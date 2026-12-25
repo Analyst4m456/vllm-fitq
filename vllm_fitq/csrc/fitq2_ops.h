@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: Apache-2.0
+// Clean-room FITQ 2.0 CUDA kernel declarations.
+#pragma once
+
+#include <torch/extension.h>
+#include <optional>
+
+namespace vllm_fitq {
+
+// Stage 1: sign_in flip + normalized Sylvester FWHT + block-128 dynamic INT8 A8 + S_tok.
+// Returns {a_i8 [M, K], scale [M, K/b_a8], S_tok [M], block_sum [M, K/b_a8]}.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+rot_a8_quant(
+    const torch::Tensor& x,
+    const std::optional<torch::Tensor>& sign_in,
+    int64_t rot_in,
+    int64_t a8_block_size);
+
+// Stage 4: normalized Sylvester FWHT (block rot_out) + out_signs flip -> cast to out_dtype.
+torch::Tensor inv_rot_out(
+    const torch::Tensor& y_rot,
+    const std::optional<torch::Tensor>& out_signs,
+    int64_t rot_out,
+    c10::ScalarType out_dtype);
+
+// Stage 4 (MoE indexed variant): per-expert out_signs [E, ceil(N/32)] with expert_per_row [M_rows].
+torch::Tensor moe_inv_rot_out(
+    const torch::Tensor& y_rot,
+    const torch::Tensor& out_signs,
+    const torch::Tensor& expert_per_row,
+    int64_t rot_out,
+    c10::ScalarType out_dtype);
+
+// Stage 2+3 Regime A (decode, small M): dp4a GEMV over input-major [K/16, N/16, W] tiles.
+// Output is FP32 [M, N] (when rot_out > 1) or out_dtype [M, N] (when rot_out == 1).
+torch::Tensor packed_gemv(
+    const torch::Tensor& a_i8,
+    const torch::Tensor& scale,
+    const torch::Tensor& s_tok,
+    const torch::Tensor& streams,
+    const torch::Tensor& s_row,
+    int64_t code_id,
+    double unit,
+    int64_t a8_block_size,
+    c10::ScalarType out_dtype);
+
+// Diagnostic / conformance helper: compute exact int32 block-128 dot products [M, N, K/b_a8].
+// Returns signed-i8 dots (for fq5/fq5p5/fq6) or direct unsigned-q dots (for fq0p5..fq4p5).
+torch::Tensor packed_block_dots(
+    const torch::Tensor& a_i8,
+    const torch::Tensor& streams,
+    int64_t code_id,
+    int64_t a8_block_size);
+
+// Unrotated A16 GEMV/GEMM for rot_in == 1 packed weights (no dynamic A8).
+torch::Tensor packed_a16_matmul(
+    const torch::Tensor& x,
+    const torch::Tensor& streams,
+    const torch::Tensor& s_row,
+    int64_t code_id,
+    double unit,
+    c10::ScalarType out_dtype);
+
+// Plain8 A8 GEMV/GEMM (rot_in > 1) and A16 (rot_in == 1).
+torch::Tensor plain8_a8_matmul(
+    const torch::Tensor& a_i8,
+    const torch::Tensor& scale,
+    const torch::Tensor& q_u8,
+    const torch::Tensor& s_row,
+    int64_t a8_block_size,
+    c10::ScalarType out_dtype);
+
+torch::Tensor plain8_a16_matmul(
+    const torch::Tensor& x,
+    const torch::Tensor& q_u8,
+    const torch::Tensor& s_row,
+    c10::ScalarType out_dtype);
+
+// Full dequantize of input-major [K/16, N/16, W] packed weight -> rotated FP32 [N, K] (for tests / fallback).
+torch::Tensor dequant_packed_weight(
+    const torch::Tensor& streams,
+    const torch::Tensor& s_row,
+    int64_t code_id,
+    double unit);
+
+// Table lookups for int8row and packedrow (embeddings / LM head).
+torch::Tensor embedding_int8row(
+    const torch::Tensor& indices,
+    const torch::Tensor& q_u8,
+    const torch::Tensor& scales,
+    c10::ScalarType out_dtype);
+
+torch::Tensor embedding_packedrow(
+    const torch::Tensor& indices,
+    const torch::Tensor& streams,
+    const torch::Tensor& scales,
+    int64_t d,
+    int64_t code_id,
+    double unit,
+    c10::ScalarType out_dtype);
+
+torch::Tensor dequant_packedrow(
+    const torch::Tensor& streams,
+    const torch::Tensor& scales,
+    int64_t d,
+    int64_t code_id,
+    double unit,
+    c10::ScalarType out_dtype);
+
+// Stage 2+3 Regime B (prefill / batch, M > 8): sm_80+ mma.sync.m16n8k32 INT8 Tensor Core GEMM.
+torch::Tensor packed_gemm_mma(
+    const torch::Tensor& a_i8,
+    const torch::Tensor& scale,
+    const torch::Tensor& s_tok,
+    const torch::Tensor& streams,
+    const torch::Tensor& s_row,
+    int64_t code_id,
+    double unit,
+    int64_t a8_block_size,
+    c10::ScalarType out_dtype);
+
+// Grouped MoE GEMV/GEMM (M1 uniform code per MoE layer, CUDA Graph compatible, zero host sync).
+torch::Tensor moe_packed_gemm(
+    const torch::Tensor& a_i8,
+    const torch::Tensor& scale,
+    const torch::Tensor& s_tok,
+    const torch::Tensor& streams,
+    const torch::Tensor& s_row,
+    const torch::Tensor& sorted_token_ids,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& num_tokens_post_padded,
+    const std::optional<torch::Tensor>& topk_weights,
+    int64_t num_valid_tokens,
+    int64_t top_k,
+    int64_t a_row_div,
+    int64_t block_size,
+    int64_t code_id,
+    double unit,
+    int64_t a8_block_size,
+    c10::ScalarType out_dtype);
+
+}  // namespace vllm_fitq

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68", "wheel", "torch", "ninja"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-fitq"
+version = "0.1.0"
+description = "Clean-room FITQ 2.0 quantization plugin and sm_80+ CUDA kernels for vLLM"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.10"
+dependencies = [
+    "safetensors>=0.4.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "numpy>=1.26",
+]
+
+[project.entry-points."vllm.general_plugins"]
+fitq = "vllm_fitq:register"
+
+[tool.setuptools.packages.find]
+include = ["vllm_fitq*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

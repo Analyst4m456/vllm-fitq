@@ -1,0 +1,605 @@
+// SPDX-License-Identifier: Apache-2.0
+// Stage 1 (sign_in + Sylvester FWHT + Block-128 dynamic A8 + S_tok)
+// and Stage 4 (Sylvester FWHT + out_signs inverse output rotation).
+#include "fitq2_ops.h"
+
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cmath>
+#include <cstdint>
+
+namespace vllm_fitq {
+namespace {
+
+__device__ __forceinline__ float load_as_fp32(const float* p, int64_t idx) {
+  return p[idx];
+}
+__device__ __forceinline__ float load_as_fp32(const __half* p, int64_t idx) {
+  return __half2float(p[idx]);
+}
+__device__ __forceinline__ float load_as_fp32(const __nv_bfloat16* p, int64_t idx) {
+  return __bfloat162float(p[idx]);
+}
+
+__device__ __forceinline__ void store_from_fp32(float* p, int64_t idx, float v) {
+  p[idx] = v;
+}
+__device__ __forceinline__ void store_from_fp32(__half* p, int64_t idx, float v) {
+  p[idx] = __float2half_rn(v);
+}
+__device__ __forceinline__ void store_from_fp32(__nv_bfloat16* p, int64_t idx, float v) {
+  p[idx] = __float2bfloat16_rn(v);
+}
+
+__device__ __forceinline__ float apply_sign_bit(float v, const uint32_t* signs, int idx) {
+  uint32_t bit = (signs[idx >> 5] >> (idx & 31)) & 1u;
+  return bit ? -v : v;
+}
+
+// Warp-level 32-element Sylvester FWHT in FP32.
+__device__ __forceinline__ void fwht32_warp(float& v, int lane) {
+#pragma unroll
+  for (int h = 1; h < 32; h <<= 1) {
+    float other = __shfl_xor_sync(0xFFFFFFFFu, v, h);
+    v = (lane & h) ? (other - v) : (v + other);
+  }
+}
+
+// General Sylvester FWHT pass (arbitrary power-of-2 rot_block >= 16, up to 4096) in FP32.
+template <typename InT>
+__global__ void fwht_sign_in_general_kernel(
+    const InT* __restrict__ x,
+    const uint32_t* __restrict__ sign_in,
+    float* __restrict__ x_rot,
+    int64_t K,
+    int rot_block,
+    float inv_sqrt_b) {
+  extern __shared__ float smem[];
+  int b = blockIdx.x;
+  int m = blockIdx.y;
+  int k_base = b * rot_block;
+  int64_t row_off = static_cast<int64_t>(m) * K + k_base;
+
+  for (int i = threadIdx.x; i < rot_block; i += blockDim.x) {
+    float v = load_as_fp32(x, row_off + i);
+    if (sign_in != nullptr) {
+      v = apply_sign_bit(v, sign_in, k_base + i);
+    }
+    smem[i] = v;
+  }
+  __syncthreads();
+
+  for (int h = 1; h < rot_block; h <<= 1) {
+    int half = rot_block >> 1;
+    for (int idx = threadIdx.x; idx < half; idx += blockDim.x) {
+      int block_id = idx / h;
+      int offset = idx - block_id * h;
+      int i0 = block_id * (2 * h) + offset;
+      int i1 = i0 + h;
+      float a = smem[i0];
+      float c = smem[i1];
+      smem[i0] = a + c;
+      smem[i1] = a - c;
+    }
+    __syncthreads();
+  }
+
+  for (int i = threadIdx.x; i < rot_block; i += blockDim.x) {
+    x_rot[row_off + i] = smem[i] * inv_sqrt_b;
+  }
+}
+
+// Fast register-only Stage 4 inverse output rotation for rot_out == 128.
+template <typename OutT>
+__global__ void inv_rot128_kernel(
+    const float* __restrict__ y_rot,
+    const uint32_t* __restrict__ out_signs,
+    const int32_t* __restrict__ expert_per_row,
+    int64_t signs_stride_u32,
+    OutT* __restrict__ y_out,
+    int64_t N,
+    float inv_sqrt_128) {
+  int b = blockIdx.x;
+  int m = blockIdx.y;
+  int lane = threadIdx.x;
+  int n_base = b * 128;
+  int64_t row_off = static_cast<int64_t>(m) * N + n_base;
+
+  float v0 = y_rot[row_off + lane];
+  float v1 = y_rot[row_off + lane + 32];
+  float v2 = y_rot[row_off + lane + 64];
+  float v3 = y_rot[row_off + lane + 96];
+
+  fwht32_warp(v0, lane);
+  fwht32_warp(v1, lane);
+  fwht32_warp(v2, lane);
+  fwht32_warp(v3, lane);
+
+  float t0 = v0 + v1;
+  float t1 = v0 - v1;
+  float t2 = v2 + v3;
+  float t3 = v2 - v3;
+
+  v0 = (t0 + t2) * inv_sqrt_128;
+  v1 = (t1 + t3) * inv_sqrt_128;
+  v2 = (t0 - t2) * inv_sqrt_128;
+  v3 = (t1 - t3) * inv_sqrt_128;
+
+  const uint32_t* row_signs = out_signs;
+  if (row_signs != nullptr && expert_per_row != nullptr) {
+    int e = expert_per_row[m];
+    row_signs = (e >= 0) ? (out_signs + static_cast<int64_t>(e) * signs_stride_u32) : nullptr;
+  }
+
+  if (row_signs != nullptr) {
+    v0 = apply_sign_bit(v0, row_signs, n_base + lane);
+    v1 = apply_sign_bit(v1, row_signs, n_base + lane + 32);
+    v2 = apply_sign_bit(v2, row_signs, n_base + lane + 64);
+    v3 = apply_sign_bit(v3, row_signs, n_base + lane + 96);
+  }
+
+  store_from_fp32(y_out, row_off + lane, v0);
+  store_from_fp32(y_out, row_off + lane + 32, v1);
+  store_from_fp32(y_out, row_off + lane + 64, v2);
+  store_from_fp32(y_out, row_off + lane + 96, v3);
+}
+
+// General Stage 4 inverse output rotation for arbitrary power-of-2 rot_out >= 16.
+template <typename OutT>
+__global__ void inv_rot_general_kernel(
+    const float* __restrict__ y_rot,
+    const uint32_t* __restrict__ out_signs,
+    const int32_t* __restrict__ expert_per_row,
+    int64_t signs_stride_u32,
+    OutT* __restrict__ y_out,
+    int64_t N,
+    int rot_block,
+    float inv_sqrt_b) {
+  extern __shared__ float smem[];
+  int b = blockIdx.x;
+  int m = blockIdx.y;
+  int n_base = b * rot_block;
+  int64_t row_off = static_cast<int64_t>(m) * N + n_base;
+
+  for (int i = threadIdx.x; i < rot_block; i += blockDim.x) {
+    smem[i] = y_rot[row_off + i];
+  }
+  __syncthreads();
+
+  for (int h = 1; h < rot_block; h <<= 1) {
+    int half = rot_block >> 1;
+    for (int idx = threadIdx.x; idx < half; idx += blockDim.x) {
+      int block_id = idx / h;
+      int offset = idx - block_id * h;
+      int i0 = block_id * (2 * h) + offset;
+      int i1 = i0 + h;
+      float a = smem[i0];
+      float c = smem[i1];
+      smem[i0] = a + c;
+      smem[i1] = a - c;
+    }
+    __syncthreads();
+  }
+
+  const uint32_t* row_signs = out_signs;
+  if (row_signs != nullptr && expert_per_row != nullptr) {
+    int e = expert_per_row[m];
+    row_signs = (e >= 0) ? (out_signs + static_cast<int64_t>(e) * signs_stride_u32) : nullptr;
+  }
+
+  for (int i = threadIdx.x; i < rot_block; i += blockDim.x) {
+    float v = smem[i] * inv_sqrt_b;
+    if (row_signs != nullptr) {
+      v = apply_sign_bit(v, row_signs, n_base + i);
+    }
+    store_from_fp32(y_out, row_off + i, v);
+  }
+}
+
+// Deterministic reduction for S_tok from scale [M, nb] and block_sum [M, nb]
+// so S_tok is bit-deterministic across runs (no non-deterministic atomicAdd order).
+__global__ void compute_s_tok_kernel(
+    const float* __restrict__ scale,
+    const int32_t* __restrict__ block_sum,
+    float* __restrict__ s_tok,
+    int num_blocks_k) {
+  int m = blockIdx.x;
+  int tid = threadIdx.x;
+  const float* sc_row = scale + static_cast<int64_t>(m) * num_blocks_k;
+  const int32_t* bs_row = block_sum + static_cast<int64_t>(m) * num_blocks_k;
+
+  double acc = 0.0;
+  for (int b = tid; b < num_blocks_k; b += blockDim.x) {
+    acc += static_cast<double>(sc_row[b]) * static_cast<double>(bs_row[b]);
+  }
+  __shared__ double smem[256];
+  smem[tid] = acc;
+  __syncthreads();
+  for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) smem[tid] += smem[tid + s];
+    __syncthreads();
+  }
+  if (tid == 0) {
+    s_tok[m] = static_cast<float>(smem[0]);
+  }
+}
+
+// Fast rot128 + a8_128 without atomicAdd (S_tok computed deterministically afterward or inline for small nb).
+template <typename InT>
+__global__ void rot128_a8_128_noatomic_kernel(
+    const InT* __restrict__ x,
+    const uint32_t* __restrict__ sign_in,
+    int8_t* __restrict__ a_i8,
+    float* __restrict__ scale_out,
+    int32_t* __restrict__ block_sum_out,
+    int64_t K,
+    int num_blocks_k,
+    float inv_sqrt_128) {
+  int b = blockIdx.x;
+  int m = blockIdx.y;
+  int lane = threadIdx.x;
+  int k_base = b * 128;
+  int64_t row_off = static_cast<int64_t>(m) * K + k_base;
+
+  float v0 = load_as_fp32(x, row_off + lane);
+  float v1 = load_as_fp32(x, row_off + lane + 32);
+  float v2 = load_as_fp32(x, row_off + lane + 64);
+  float v3 = load_as_fp32(x, row_off + lane + 96);
+
+  if (sign_in != nullptr) {
+    v0 = apply_sign_bit(v0, sign_in, k_base + lane);
+    v1 = apply_sign_bit(v1, sign_in, k_base + lane + 32);
+    v2 = apply_sign_bit(v2, sign_in, k_base + lane + 64);
+    v3 = apply_sign_bit(v3, sign_in, k_base + lane + 96);
+  }
+
+  fwht32_warp(v0, lane);
+  fwht32_warp(v1, lane);
+  fwht32_warp(v2, lane);
+  fwht32_warp(v3, lane);
+
+  float t0 = v0 + v1;
+  float t1 = v0 - v1;
+  float t2 = v2 + v3;
+  float t3 = v2 - v3;
+
+  v0 = (t0 + t2) * inv_sqrt_128;
+  v1 = (t1 + t3) * inv_sqrt_128;
+  v2 = (t0 - t2) * inv_sqrt_128;
+  v3 = (t1 - t3) * inv_sqrt_128;
+
+  float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, offset));
+  }
+  amax = fmaxf(amax, 1e-8f);
+
+  float s_inv = __fdiv_rn(127.0f, amax);
+  float sc = __fdiv_rn(amax, 127.0f);
+
+  auto quant_one = [s_inv](float v) -> int {
+    int q = __float2int_rn(v * s_inv);
+    if (q < -127) q = -127;
+    if (q > 127) q = 127;
+    return q;
+  };
+
+  int q0 = quant_one(v0);
+  int q1 = quant_one(v1);
+  int q2 = quant_one(v2);
+  int q3 = quant_one(v3);
+
+  a_i8[row_off + lane] = static_cast<int8_t>(q0);
+  a_i8[row_off + lane + 32] = static_cast<int8_t>(q1);
+  a_i8[row_off + lane + 64] = static_cast<int8_t>(q2);
+  a_i8[row_off + lane + 96] = static_cast<int8_t>(q3);
+
+  int bsum = q0 + q1 + q2 + q3;
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, offset);
+  }
+
+  if (lane == 0) {
+    int64_t b_idx = static_cast<int64_t>(m) * num_blocks_k + b;
+    scale_out[b_idx] = sc;
+    block_sum_out[b_idx] = bsum;
+  }
+}
+
+__global__ void a8_quant_general_noatomic_kernel(
+    const float* __restrict__ x_rot,
+    int8_t* __restrict__ a_i8,
+    float* __restrict__ scale_out,
+    int32_t* __restrict__ block_sum_out,
+    int64_t K,
+    int a8_block,
+    int num_blocks_k) {
+  __shared__ float s_max[256];
+  __shared__ int32_t s_sum[256];
+
+  int b = blockIdx.x;
+  int m = blockIdx.y;
+  int tid = threadIdx.x;
+  int64_t base = static_cast<int64_t>(m) * K + static_cast<int64_t>(b) * a8_block;
+
+  float local_max = 0.0f;
+  for (int i = tid; i < a8_block; i += blockDim.x) {
+    local_max = fmaxf(local_max, fabsf(x_rot[base + i]));
+  }
+  s_max[tid] = local_max;
+  __syncthreads();
+
+  for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) s_max[tid] = fmaxf(s_max[tid], s_max[tid + s]);
+    __syncthreads();
+  }
+
+  float amax = fmaxf(s_max[0], 1e-8f);
+  float s_inv = __fdiv_rn(127.0f, amax);
+  float sc = __fdiv_rn(amax, 127.0f);
+
+  int32_t local_sum = 0;
+  for (int i = tid; i < a8_block; i += blockDim.x) {
+    int q = __float2int_rn(x_rot[base + i] * s_inv);
+    if (q < -127) q = -127;
+    if (q > 127) q = 127;
+    a_i8[base + i] = static_cast<int8_t>(q);
+    local_sum += q;
+  }
+  s_sum[tid] = local_sum;
+  __syncthreads();
+
+  for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) s_sum[tid] += s_sum[tid + s];
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    int64_t b_idx = static_cast<int64_t>(m) * num_blocks_k + b;
+    scale_out[b_idx] = sc;
+    block_sum_out[b_idx] = s_sum[0];
+  }
+}
+
+void launch_inv_rot_impl(
+    const torch::Tensor& y_rot,
+    const uint32_t* sign_ptr,
+    const int32_t* expert_ptr,
+    int64_t signs_stride_u32,
+    torch::Tensor& y_out,
+    int64_t rot_out,
+    cudaStream_t stream) {
+  int64_t M = y_rot.size(0);
+  int64_t N = y_rot.size(1);
+  if (M == 0) return;
+
+  float inv_sqrt_b = static_cast<float>(1.0 / std::sqrt(static_cast<double>(rot_out)));
+  int num_blocks = static_cast<int>(N / rot_out);
+
+  auto launch_typed = [&](auto* out_ptr) {
+    using OutT = std::remove_pointer_t<decltype(out_ptr)>;
+    if (rot_out == 128) {
+      dim3 grid(num_blocks, static_cast<unsigned int>(M));
+      inv_rot128_kernel<OutT><<<grid, 32, 0, stream>>>(
+          y_rot.data_ptr<float>(),
+          sign_ptr,
+          expert_ptr,
+          signs_stride_u32,
+          out_ptr,
+          N,
+          inv_sqrt_b);
+    } else {
+      dim3 grid(num_blocks, static_cast<unsigned int>(M));
+      int threads = static_cast<int>(std::min<int64_t>(rot_out, 512));
+      size_t smem = static_cast<size_t>(rot_out) * sizeof(float);
+      inv_rot_general_kernel<OutT><<<grid, threads, smem, stream>>>(
+          y_rot.data_ptr<float>(),
+          sign_ptr,
+          expert_ptr,
+          signs_stride_u32,
+          out_ptr,
+          N,
+          static_cast<int>(rot_out),
+          inv_sqrt_b);
+    }
+  };
+
+  if (y_out.scalar_type() == torch::kFloat32) {
+    launch_typed(y_out.data_ptr<float>());
+  } else if (y_out.scalar_type() == torch::kBFloat16) {
+    launch_typed(reinterpret_cast<__nv_bfloat16*>(y_out.data_ptr<at::BFloat16>()));
+  } else if (y_out.scalar_type() == torch::kFloat16) {
+    launch_typed(reinterpret_cast<__half*>(y_out.data_ptr<at::Half>()));
+  } else {
+    TORCH_CHECK(false, "inv_rot_out: unsupported out_dtype ", y_out.scalar_type());
+  }
+}
+
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+rot_a8_quant(
+    const torch::Tensor& x,
+    const std::optional<torch::Tensor>& sign_in,
+    int64_t rot_in,
+    int64_t a8_block_size) {
+  TORCH_CHECK(x.is_cuda(), "rot_a8_quant: x must be CUDA");
+  TORCH_CHECK(x.dim() == 2, "rot_a8_quant: x must be 2D [M, K]");
+  auto x_contig = x.contiguous();
+  int64_t M = x_contig.size(0);
+  int64_t K = x_contig.size(1);
+
+  TORCH_CHECK(rot_in >= 1 && (rot_in & (rot_in - 1)) == 0 && (K % rot_in) == 0,
+              "rot_a8_quant: invalid rot_in=", rot_in, " for K=", K);
+  int64_t eff_a8 = (a8_block_size <= 0) ? K : a8_block_size;
+  TORCH_CHECK((K % eff_a8) == 0, "rot_a8_quant: K=", K, " not divisible by a8_block=", eff_a8);
+
+  const uint32_t* sign_ptr = nullptr;
+  torch::Tensor sign_contig;
+  if (sign_in.has_value()) {
+    TORCH_CHECK(sign_in->is_cuda(), "rot_a8_quant: sign_in must be CUDA");
+    sign_contig = sign_in->contiguous();
+    sign_ptr = reinterpret_cast<const uint32_t*>(sign_contig.data_ptr());
+  }
+
+  int64_t num_blocks_k = K / eff_a8;
+  auto opts = x_contig.options();
+  auto a_i8 = torch::empty({M, K}, opts.dtype(torch::kInt8));
+  auto scale = torch::empty({M, num_blocks_k}, opts.dtype(torch::kFloat32));
+  auto block_sum = torch::empty({M, num_blocks_k}, opts.dtype(torch::kInt32));
+  auto s_tok = torch::empty({M}, opts.dtype(torch::kFloat32));
+
+  if (M == 0) {
+    return {a_i8, scale, s_tok, block_sum};
+  }
+
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  if (rot_in == 128 && eff_a8 == 128) {
+    float inv_sqrt_128 = static_cast<float>(1.0 / std::sqrt(128.0));
+    dim3 grid(static_cast<unsigned int>(num_blocks_k), static_cast<unsigned int>(M));
+    if (x_contig.scalar_type() == torch::kFloat32) {
+      rot128_a8_128_noatomic_kernel<float><<<grid, 32, 0, stream>>>(
+          x_contig.data_ptr<float>(), sign_ptr,
+          a_i8.data_ptr<int8_t>(), scale.data_ptr<float>(), block_sum.data_ptr<int32_t>(),
+          K, static_cast<int>(num_blocks_k), inv_sqrt_128);
+    } else if (x_contig.scalar_type() == torch::kBFloat16) {
+      rot128_a8_128_noatomic_kernel<__nv_bfloat16><<<grid, 32, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(x_contig.data_ptr<at::BFloat16>()), sign_ptr,
+          a_i8.data_ptr<int8_t>(), scale.data_ptr<float>(), block_sum.data_ptr<int32_t>(),
+          K, static_cast<int>(num_blocks_k), inv_sqrt_128);
+    } else if (x_contig.scalar_type() == torch::kFloat16) {
+      rot128_a8_128_noatomic_kernel<__half><<<grid, 32, 0, stream>>>(
+          reinterpret_cast<const __half*>(x_contig.data_ptr<at::Half>()), sign_ptr,
+          a_i8.data_ptr<int8_t>(), scale.data_ptr<float>(), block_sum.data_ptr<int32_t>(),
+          K, static_cast<int>(num_blocks_k), inv_sqrt_128);
+    } else {
+      TORCH_CHECK(false, "rot_a8_quant: unsupported x dtype ", x_contig.scalar_type());
+    }
+  } else {
+    torch::Tensor x_rot;
+    if (rot_in == 1) {
+      x_rot = (x_contig.scalar_type() == torch::kFloat32)
+                  ? x_contig
+                  : x_contig.to(torch::kFloat32);
+    } else {
+      x_rot = torch::empty({M, K}, opts.dtype(torch::kFloat32));
+      float inv_sqrt_b = static_cast<float>(1.0 / std::sqrt(static_cast<double>(rot_in)));
+      dim3 grid(static_cast<unsigned int>(K / rot_in), static_cast<unsigned int>(M));
+      int threads = static_cast<int>(std::min<int64_t>(rot_in, 512));
+      size_t smem = static_cast<size_t>(rot_in) * sizeof(float);
+      if (x_contig.scalar_type() == torch::kFloat32) {
+        fwht_sign_in_general_kernel<float><<<grid, threads, smem, stream>>>(
+            x_contig.data_ptr<float>(), sign_ptr, x_rot.data_ptr<float>(),
+            K, static_cast<int>(rot_in), inv_sqrt_b);
+      } else if (x_contig.scalar_type() == torch::kBFloat16) {
+        fwht_sign_in_general_kernel<__nv_bfloat16><<<grid, threads, smem, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x_contig.data_ptr<at::BFloat16>()),
+            sign_ptr, x_rot.data_ptr<float>(),
+            K, static_cast<int>(rot_in), inv_sqrt_b);
+      } else if (x_contig.scalar_type() == torch::kFloat16) {
+        fwht_sign_in_general_kernel<__half><<<grid, threads, smem, stream>>>(
+            reinterpret_cast<const __half*>(x_contig.data_ptr<at::Half>()),
+            sign_ptr, x_rot.data_ptr<float>(),
+            K, static_cast<int>(rot_in), inv_sqrt_b);
+      } else {
+        TORCH_CHECK(false, "rot_a8_quant: unsupported x dtype ", x_contig.scalar_type());
+      }
+    }
+
+    dim3 qgrid(static_cast<unsigned int>(num_blocks_k), static_cast<unsigned int>(M));
+    int qthreads = static_cast<int>(std::min<int64_t>(eff_a8, 256));
+    // Ensure power-of-2 threads for tree reduction.
+    int p2 = 1;
+    while ((p2 << 1) <= qthreads) p2 <<= 1;
+    a8_quant_general_noatomic_kernel<<<qgrid, p2, 0, stream>>>(
+        x_rot.data_ptr<float>(),
+        a_i8.data_ptr<int8_t>(),
+        scale.data_ptr<float>(),
+        block_sum.data_ptr<int32_t>(),
+        K,
+        static_cast<int>(eff_a8),
+        static_cast<int>(num_blocks_k));
+  }
+
+  // Deterministic FP64-accumulated S_tok reduction per token (very cheap: M blocks).
+  int rthreads = 32;
+  while (rthreads < num_blocks_k && rthreads < 256) rthreads <<= 1;
+  compute_s_tok_kernel<<<static_cast<unsigned int>(M), rthreads, 0, stream>>>(
+      scale.data_ptr<float>(),
+      block_sum.data_ptr<int32_t>(),
+      s_tok.data_ptr<float>(),
+      static_cast<int>(num_blocks_k));
+
+  return {a_i8, scale, s_tok, block_sum};
+}
+
+torch::Tensor inv_rot_out(
+    const torch::Tensor& y_rot,
+    const std::optional<torch::Tensor>& out_signs,
+    int64_t rot_out,
+    c10::ScalarType out_dtype) {
+  TORCH_CHECK(y_rot.is_cuda() && y_rot.dim() == 2, "inv_rot_out: y_rot must be 2D CUDA");
+  auto y_f32 = (y_rot.scalar_type() == torch::kFloat32)
+                   ? y_rot.contiguous()
+                   : y_rot.to(torch::kFloat32).contiguous();
+  int64_t M = y_f32.size(0);
+  int64_t N = y_f32.size(1);
+
+  if (rot_out <= 1) {
+    return (out_dtype == torch::kFloat32) ? y_f32 : y_f32.to(out_dtype);
+  }
+  TORCH_CHECK((rot_out & (rot_out - 1)) == 0 && (N % rot_out) == 0,
+              "inv_rot_out: invalid rot_out=", rot_out, " for N=", N);
+
+  const uint32_t* sign_ptr = nullptr;
+  torch::Tensor sign_contig;
+  if (out_signs.has_value()) {
+    TORCH_CHECK(out_signs->is_cuda(), "inv_rot_out: out_signs must be CUDA");
+    sign_contig = out_signs->contiguous();
+    sign_ptr = reinterpret_cast<const uint32_t*>(sign_contig.data_ptr());
+  }
+
+  auto y_out = torch::empty({M, N}, y_f32.options().dtype(out_dtype));
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  launch_inv_rot_impl(y_f32, sign_ptr, nullptr, 0, y_out, rot_out, stream);
+  return y_out;
+}
+
+torch::Tensor moe_inv_rot_out(
+    const torch::Tensor& y_rot,
+    const torch::Tensor& out_signs,
+    const torch::Tensor& expert_per_row,
+    int64_t rot_out,
+    c10::ScalarType out_dtype) {
+  TORCH_CHECK(y_rot.is_cuda() && y_rot.dim() == 2, "moe_inv_rot_out: y_rot must be 2D CUDA");
+  auto y_f32 = (y_rot.scalar_type() == torch::kFloat32)
+                   ? y_rot.contiguous()
+                   : y_rot.to(torch::kFloat32).contiguous();
+  int64_t M = y_f32.size(0);
+  int64_t N = y_f32.size(1);
+  if (rot_out <= 1) {
+    return (out_dtype == torch::kFloat32) ? y_f32 : y_f32.to(out_dtype);
+  }
+  auto signs_c = out_signs.contiguous();
+  auto exp_c = expert_per_row.to(torch::kInt32).contiguous();
+  TORCH_CHECK(signs_c.dim() == 2, "moe_inv_rot_out: out_signs must be 2D [E, ceil(N/32)]");
+
+  auto y_out = torch::empty({M, N}, y_f32.options().dtype(out_dtype));
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  launch_inv_rot_impl(
+      y_f32,
+      reinterpret_cast<const uint32_t*>(signs_c.data_ptr()),
+      exp_c.data_ptr<int32_t>(),
+      signs_c.size(1),
+      y_out,
+      rot_out,
+      stream);
+  return y_out;
+}
+
+}  // namespace vllm_fitq
