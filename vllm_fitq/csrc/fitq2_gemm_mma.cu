@@ -30,6 +30,8 @@ __device__ __forceinline__ void mma_m16n8k32_s8(
       "{%0, %1, %2, %3};\n"
       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__)
+#error "vllm-fitq MMA kernels require sm_80 or newer (__CUDA_ARCH__ >= 800)"
 #else
   (void)d0; (void)d1; (void)d2; (void)d3;
   (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;

@@ -1,17 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
-"""FitqLinearMethod(LinearMethodBase) for FITQ 2.0 `packed` and `plain8` projections."""
+"""FitqLinearMethod(LinearMethodBase) for FITQ 2.0 `packed`, `plain8`, and mixed fused projections."""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 from torch.nn import Parameter
 
-from vllm.model_executor.layers.linear import LinearMethodBase, RowParallelLinear
+from vllm.model_executor.layers.linear import (
+    LinearMethodBase,
+    QKVParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
+from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_fitq import ops
-from vllm_fitq.codes import CODE_SPECS
+from vllm_fitq.codes import CODE_SPECS, FitqCodeSpec
 from vllm_fitq.manifest import FitqManifestError, FitqTensorRecord
 
 if TYPE_CHECKING:
@@ -19,7 +26,7 @@ if TYPE_CHECKING:
 
 
 class FitqLinearMethod(LinearMethodBase):
-    """Zero-patch vLLM linear quantization method for FITQ 2.0 `packed` and `plain8`."""
+    """Zero-patch vLLM linear quantization method for FITQ 2.0 `packed`, `plain8`, and mixed fused layers."""
 
     def __init__(
         self,
@@ -28,56 +35,83 @@ class FitqLinearMethod(LinearMethodBase):
         prefix: str,
     ) -> None:
         super().__init__()
+        if not records:
+            raise FitqManifestError(f"FitqLinearMethod on {prefix!r} received empty records")
+        for r in records:
+            if r.kind not in ("packed", "plain8", "exact"):
+                raise FitqManifestError(
+                    f"FitqLinearMethod on {prefix!r} does not support record {r.name!r} "
+                    f"of kind={r.kind!r}"
+                )
+
         self.quant_config = quant_config
         self.records = records
         self.prefix = prefix
 
-        kinds = {r.kind for r in records}
-        if len(kinds) != 1:
-            raise FitqManifestError(
-                f"Fused linear {prefix!r} cannot mix storage kinds {sorted(kinds)}"
-            )
-        self.kind = records[0].kind
+        first = records[0]
+        self.is_uniform_fused = first.kind in ("packed", "plain8") and all(
+            r.kind == first.kind
+            and r.code == first.code
+            and r.rot_in == first.rot_in
+            and r.rot_out == first.rot_out
+            and r.sign_in == first.sign_in
+            for r in records[1:]
+        )
 
-        # Shared input rotation invariant for fused projections (e.g. QKV or gate_up).
-        rot_ins = {r.rot_in for r in records}
-        sign_ins = {r.sign_in for r in records}
-        if len(rot_ins) != 1 or len(sign_ins) != 1:
-            raise FitqManifestError(
-                f"Fused linear {prefix!r} sub-projections must share (rot_in, sign_in): "
-                f"got rot_ins={rot_ins}, sign_ins={sign_ins}"
-            )
-        self.rot_in = records[0].rot_in
-        self.sign_in_name = records[0].sign_in
+        self.sub_specs: list[FitqCodeSpec | None] = [
+            CODE_SPECS[r.code] if r.kind == "packed" and r.code is not None else None
+            for r in records
+        ]
+        self.sub_units: list[float] = [
+            float(r.unit) if r.kind == "packed" and r.unit is not None else 1.0
+            for r in records
+        ]
 
-        rot_outs = {r.rot_out for r in records}
-        if len(rot_outs) != 1:
-            raise FitqManifestError(
-                f"Fused linear {prefix!r} sub-projections have mismatched rot_out: {rot_outs}"
-            )
-        self.rot_out = records[0].rot_out
-
-        # Determine whether all sub-shards share a single packed code (fast fused kernel)
-        # or have heterogeneous codes (separate per-shard streams sharing Stage 1).
-        if self.kind == "packed":
-            codes = [r.code for r in records]
-            self.is_heterogeneous = len(set(codes)) > 1
-            self.base_spec = CODE_SPECS[codes[0]] if not self.is_heterogeneous else None
-            self.base_unit = float(records[0].unit) if not self.is_heterogeneous else 1.0
-            self.sub_specs = [CODE_SPECS[c] for c in codes]
-            self.sub_units = [float(r.unit) for r in records]
+        if self.is_uniform_fused:
+            self.kind = first.kind
+            self.rot_in = first.rot_in
+            self.sign_in_name = first.sign_in
+            self.rot_out = first.rot_out
+            self.base_spec = self.sub_specs[0]
+            self.base_unit = self.sub_units[0]
         else:
-            self.is_heterogeneous = False
+            self.kind = "hetero"
+            self.rot_in = 1
+            self.sign_in_name = None
+            self.rot_out = 1
             self.base_spec = None
             self.base_unit = 1.0
-            self.sub_specs = []
-            self.sub_units = []
 
         self._shard_id_to_idx: dict[object, int] = {}
-        if len(records) == 3:
-            self._shard_id_to_idx = {"q": 0, "k": 1, "v": 2, 0: 0, 1: 1, 2: 2}
+        if len(records) == 1:
+            self._shard_id_to_idx = {None: 0, 0: 0, "0": 0}
         elif len(records) == 2:
-            self._shard_id_to_idx = {0: 0, 1: 1, "gate": 0, "up": 1}
+            self._shard_id_to_idx = {
+                0: 0,
+                1: 1,
+                "0": 0,
+                "1": 1,
+                "gate": 0,
+                "up": 1,
+                "q_a": 0,
+                "kv_a": 1,
+                "q_a_proj": 0,
+                "kv_a_proj_with_mqa": 1,
+            }
+        elif len(records) == 3:
+            self._shard_id_to_idx = {
+                "q": 0,
+                "k": 1,
+                "v": 2,
+                0: 0,
+                1: 1,
+                2: 2,
+                "0": 0,
+                "1": 1,
+                "2": 2,
+            }
+        else:
+            self._shard_id_to_idx = {i: i for i in range(len(records))}
 
     def create_weights(
         self,
@@ -89,15 +123,34 @@ class FitqLinearMethod(LinearMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ) -> None:
-        del params_dtype
-        total_out_part = sum(output_partition_sizes)
+        is_row_parallel = isinstance(layer, RowParallelLinear)
+        is_replicated = isinstance(layer, ReplicatedLinear)
+        is_vocab_parallel = isinstance(layer, VocabParallelEmbedding)
+
+        if len(output_partition_sizes) == len(self.records):
+            part_sizes = list(output_partition_sizes)
+        elif (
+            len(output_partition_sizes) == 1
+            and is_replicated
+            and sum(r.shape[0] for r in self.records) == output_partition_sizes[0]
+        ):
+            part_sizes = [r.shape[0] for r in self.records]
+        elif self.is_uniform_fused:
+            part_sizes = list(output_partition_sizes)
+        else:
+            raise FitqManifestError(
+                f"{self.prefix}: output_partition_sizes={output_partition_sizes} "
+                f"does not match {len(self.records)} heterogeneous manifest records"
+            )
+
+        total_out_part = sum(part_sizes)
         layer._fitq_input_size = input_size
         layer._fitq_input_size_per_partition = input_size_per_partition
         layer._fitq_output_size = output_size
-        layer._fitq_output_partition_sizes = list(output_partition_sizes)
-
-        is_row_parallel = isinstance(layer, RowParallelLinear)
+        layer._fitq_output_partition_sizes = part_sizes
         layer._fitq_is_row_parallel = is_row_parallel
+        layer._fitq_is_replicated = is_replicated
+        layer._fitq_is_vocab_parallel = is_vocab_parallel
 
         # Resolve effective A8 block size for this partition's K.
         man = self.quant_config.manifest
@@ -105,24 +158,40 @@ class FitqLinearMethod(LinearMethodBase):
         a8_block = man.resolve_a8_block_size(input_size_per_partition)
         layer._fitq_a8_block_size = 0 if a8_block is None else int(a8_block)
 
-        # Validate TP divisibility invariants (FORMAT.md §4).
-        if self.rot_in > 1 and (input_size_per_partition % self.rot_in) != 0:
-            raise FitqManifestError(
-                f"{self.prefix}: K_part={input_size_per_partition} not divisible by rot_in={self.rot_in}"
-            )
-        if self.rot_out > 1 and (total_out_part % self.rot_out) != 0:
-            raise FitqManifestError(
-                f"{self.prefix}: N_part={total_out_part} not divisible by rot_out={self.rot_out}"
-            )
+        tp_size = getattr(layer, "tp_size", 1)
 
-        if self.kind == "packed":
-            if (input_size_per_partition % 16) != 0 or (total_out_part % 16) != 0:
+        if self.is_uniform_fused:
+            # Validate TP and per-sub-projection divisibility invariants (FORMAT.md §4).
+            if self.rot_in > 1 and (input_size_per_partition % self.rot_in) != 0:
                 raise FitqManifestError(
-                    f"{self.prefix}: packed partition ({total_out_part}, {input_size_per_partition}) "
-                    "must be multiples of 16"
+                    f"{self.prefix}: K_part={input_size_per_partition} not divisible by rot_in={self.rot_in}"
                 )
+            if (input_size_per_partition % 16) != 0:
+                raise FitqManifestError(
+                    f"{self.prefix}: {self.kind} K_part={input_size_per_partition} must be a multiple of 16"
+                )
+            for idx, part_n in enumerate(part_sizes):
+                if (part_n % 16) != 0:
+                    raise FitqManifestError(
+                        f"{self.prefix}: shard {idx} N_part={part_n} must be a multiple of 16"
+                    )
+                if self.rot_out > 1 and (part_n % self.rot_out) != 0:
+                    raise FitqManifestError(
+                        f"{self.prefix}: shard {idx} N_part={part_n} not divisible by rot_out={self.rot_out}"
+                    )
+                if (
+                    self.rot_out > 1
+                    and (
+                        len(part_sizes) > 1
+                        or (not is_row_parallel and not is_replicated and tp_size > 1)
+                    )
+                    and (part_n % 32) != 0
+                ):
+                    raise FitqManifestError(
+                        f"{self.prefix}: shard {idx} N_part={part_n} must be a multiple of 32 for out_signs"
+                    )
 
-            if not self.is_heterogeneous:
+            if self.kind == "packed":
                 assert self.base_spec is not None
                 streams = Parameter(
                     torch.empty(
@@ -133,131 +202,393 @@ class FitqLinearMethod(LinearMethodBase):
                     ),
                     requires_grad=False,
                 )
-                set_weight_attrs(
-                    streams,
-                    {
-                        "input_dim": 0,
-                        "output_dim": 1,
-                        "packed_dim": 1,
-                        "packed_factor": 16,
-                        "pack_factor": 16,
-                        **extra_weight_attrs,
-                    },
-                )
-                layer.register_parameter("streams", streams)
-            else:
-                # Heterogeneous merged linear: allocate per-shard stream buffers + custom loader.
-                for idx, (part_n, spec) in enumerate(
-                    zip(output_partition_sizes, self.sub_specs)
-                ):
-                    buf = Parameter(
-                        torch.empty(
-                            input_size_per_partition // 16,
-                            part_n // 16,
-                            spec.W,
-                            dtype=torch.uint32,
-                        ),
-                        requires_grad=False,
+                if is_vocab_parallel:
+                    base_attrs = {
+                        k: v
+                        for k, v in extra_weight_attrs.items()
+                        if k not in ("weight_loader", "weight_loader_v2")
+                    }
+                    set_weight_attrs(
+                        streams,
+                        {
+                            "input_dim": 0,
+                            "output_dim": 1,
+                            "packed_dim": 1,
+                            "packed_factor": 16,
+                            "pack_factor": 16,
+                            **base_attrs,
+                            "weight_loader": self._make_vocab_streams_loader(layer),
+                        },
                     )
-                    layer.register_parameter(f"streams_{idx}", buf)
+                elif is_row_parallel:
+                    set_weight_attrs(
+                        streams,
+                        {
+                            "input_dim": 0,
+                            "packed_dim": 0,
+                            "packed_factor": 16,
+                            "pack_factor": 16,
+                            **extra_weight_attrs,
+                        },
+                    )
+                else:
+                    set_weight_attrs(
+                        streams,
+                        {
+                            "input_dim": 0,
+                            "output_dim": 1,
+                            "packed_dim": 1,
+                            "packed_factor": 16,
+                            "pack_factor": 16,
+                            **extra_weight_attrs,
+                        },
+                    )
+                layer.register_parameter("streams", streams)
+            else:  # plain8
+                q = Parameter(
+                    torch.empty(total_out_part, input_size_per_partition, dtype=torch.uint8),
+                    requires_grad=False,
+                )
+                if is_row_parallel:
+                    set_weight_attrs(q, {"input_dim": 1, **extra_weight_attrs})
+                else:
+                    set_weight_attrs(
+                        q, {"input_dim": 1, "output_dim": 0, **extra_weight_attrs}
+                    )
+                layer.register_parameter("q", q)
 
-                # Dispatcher parameter matched by vLLM's `*.streams` weight name.
+            # Unconditional FP32 linear row scales (FORMAT.md §1.2).
+            s_row = Parameter(
+                torch.zeros(total_out_part, dtype=torch.float32)
+                if is_vocab_parallel
+                else torch.empty(total_out_part, dtype=torch.float32),
+                requires_grad=False,
+            )
+            s_row_attrs = dict(extra_weight_attrs)
+            if not is_row_parallel:
+                s_row_attrs["output_dim"] = 0
+            set_weight_attrs(s_row, s_row_attrs)
+            layer.register_parameter("s_row", s_row)
+
+            # Optional output rotation sign bits (iff rot_out > 1).
+            if self.rot_out > 1:
+                os_words = (total_out_part + 31) // 32
+                out_signs = Parameter(
+                    torch.zeros(os_words, dtype=torch.uint32)
+                    if is_vocab_parallel
+                    else torch.empty(os_words, dtype=torch.uint32),
+                    requires_grad=False,
+                )
+                if is_vocab_parallel:
+                    base_attrs = {
+                        k: v
+                        for k, v in extra_weight_attrs.items()
+                        if k not in ("weight_loader", "weight_loader_v2")
+                    }
+                    set_weight_attrs(
+                        out_signs,
+                        {
+                            "output_dim": 0,
+                            "packed_dim": 0,
+                            "packed_factor": 32,
+                            "pack_factor": 32,
+                            **base_attrs,
+                            "weight_loader": self._make_vocab_out_signs_loader(layer),
+                        },
+                    )
+                else:
+                    os_attrs = dict(extra_weight_attrs)
+                    if not is_row_parallel:
+                        os_attrs.update(
+                            {
+                                "output_dim": 0,
+                                "packed_dim": 0,
+                                "packed_factor": 32,
+                                "pack_factor": 32,
+                            }
+                        )
+                    set_weight_attrs(out_signs, os_attrs)
+                layer.register_parameter("out_signs", out_signs)
+        else:
+            # Heterogeneous fused linear: mixed codes, mixed packed/plain8/exact,
+            # mixed rot_out, or mixed (rot_in, sign_in).
+            has_packed = False
+            has_plain8 = False
+            has_exact = False
+            has_s_row = False
+            has_out_signs = False
+
+            for idx, (rec, part_n) in enumerate(zip(self.records, part_sizes)):
+                if rec.kind in ("packed", "plain8"):
+                    if (input_size_per_partition % 16) != 0 or (part_n % 16) != 0:
+                        raise FitqManifestError(
+                            f"{self.prefix}: shard {idx} ({rec.kind}) partition ({part_n}, "
+                            f"{input_size_per_partition}) must be multiples of 16"
+                        )
+                    if rec.rot_in > 1 and (input_size_per_partition % rec.rot_in) != 0:
+                        raise FitqManifestError(
+                            f"{self.prefix}: shard {idx} K_part={input_size_per_partition} "
+                            f"not divisible by rot_in={rec.rot_in}"
+                        )
+                    if rec.rot_out > 1 and (part_n % rec.rot_out) != 0:
+                        raise FitqManifestError(
+                            f"{self.prefix}: shard {idx} N_part={part_n} "
+                            f"not divisible by rot_out={rec.rot_out}"
+                        )
+                    if (
+                        rec.rot_out > 1
+                        and not is_row_parallel
+                        and not is_replicated
+                        and tp_size > 1
+                        and (part_n % 32) != 0
+                    ):
+                        raise FitqManifestError(
+                            f"{self.prefix}: shard {idx} N_part={part_n} must be a multiple of 32 for out_signs"
+                        )
+
+                    if rec.kind == "packed":
+                        has_packed = True
+                        spec = self.sub_specs[idx]
+                        assert spec is not None
+                        layer.register_parameter(
+                            f"streams_{idx}",
+                            Parameter(
+                                torch.empty(
+                                    input_size_per_partition // 16,
+                                    part_n // 16,
+                                    spec.W,
+                                    dtype=torch.uint32,
+                                ),
+                                requires_grad=False,
+                            ),
+                        )
+                    else:  # plain8
+                        has_plain8 = True
+                        layer.register_parameter(
+                            f"q_{idx}",
+                            Parameter(
+                                torch.empty(
+                                    part_n, input_size_per_partition, dtype=torch.uint8
+                                ),
+                                requires_grad=False,
+                            ),
+                        )
+
+                    has_s_row = True
+                    layer.register_parameter(
+                        f"s_row_{idx}",
+                        Parameter(torch.empty(part_n, dtype=torch.float32), requires_grad=False),
+                    )
+                    if rec.rot_out > 1:
+                        has_out_signs = True
+                        layer.register_parameter(
+                            f"out_signs_{idx}",
+                            Parameter(
+                                torch.empty((part_n + 31) // 32, dtype=torch.uint32),
+                                requires_grad=False,
+                            ),
+                        )
+                else:  # exact
+                    has_exact = True
+                    layer.register_parameter(
+                        f"weight_{idx}",
+                        Parameter(
+                            torch.empty(
+                                part_n, input_size_per_partition, dtype=params_dtype
+                            ),
+                            requires_grad=False,
+                        ),
+                    )
+
+            # Register zero-size dispatcher proxy parameters for each part present.
+            if has_packed:
                 streams_proxy = Parameter(torch.empty(0, dtype=torch.uint32), requires_grad=False)
                 set_weight_attrs(
-                    streams_proxy,
-                    {"weight_loader": self._make_hetero_streams_loader(layer)},
+                    streams_proxy, {"weight_loader": self._make_hetero_loader(layer, "streams")}
                 )
                 layer.register_parameter("streams", streams_proxy)
+            if has_plain8:
+                q_proxy = Parameter(torch.empty(0, dtype=torch.uint8), requires_grad=False)
+                set_weight_attrs(
+                    q_proxy, {"weight_loader": self._make_hetero_loader(layer, "q")}
+                )
+                layer.register_parameter("q", q_proxy)
+            if has_exact:
+                weight_proxy = Parameter(torch.empty(0, dtype=params_dtype), requires_grad=False)
+                set_weight_attrs(
+                    weight_proxy, {"weight_loader": self._make_hetero_loader(layer, "weight")}
+                )
+                layer.register_parameter("weight", weight_proxy)
+            if has_s_row:
+                s_row_proxy = Parameter(torch.empty(0, dtype=torch.float32), requires_grad=False)
+                set_weight_attrs(
+                    s_row_proxy, {"weight_loader": self._make_hetero_loader(layer, "s_row")}
+                )
+                layer.register_parameter("s_row", s_row_proxy)
+            if has_out_signs:
+                os_proxy = Parameter(torch.empty(0, dtype=torch.uint32), requires_grad=False)
+                set_weight_attrs(
+                    os_proxy, {"weight_loader": self._make_hetero_loader(layer, "out_signs")}
+                )
+                layer.register_parameter("out_signs", os_proxy)
 
-        elif self.kind == "plain8":
-            q = Parameter(
-                torch.empty(total_out_part, input_size_per_partition, dtype=torch.uint8),
-                requires_grad=False,
-            )
-            set_weight_attrs(q, {"input_dim": 1, "output_dim": 0, **extra_weight_attrs})
-            layer.register_parameter("q", q)
-
-        # Unconditional FP32 linear row scales (FORMAT.md §1.2).
-        s_row = Parameter(torch.empty(total_out_part, dtype=torch.float32), requires_grad=False)
-        s_row_attrs = dict(extra_weight_attrs)
-        if not is_row_parallel:
-            s_row_attrs["output_dim"] = 0
-        set_weight_attrs(s_row, s_row_attrs)
-        layer.register_parameter("s_row", s_row)
-
-        # Optional output rotation sign bits (iff rot_out > 1).
-        if self.rot_out > 1:
-            if (total_out_part % 32) != 0:
+    def _make_vocab_streams_loader(self, layer: torch.nn.Module):
+        def _loader(param: Parameter, loaded_weight: torch.Tensor) -> None:
+            si = layer.shard_indices
+            start = si.org_vocab_start_index
+            end = si.org_vocab_end_index
+            if (start % 16) != 0 or (end % 16) != 0:
                 raise FitqManifestError(
-                    f"{self.prefix}: rot_out={self.rot_out} requires N_part={total_out_part} multiple of 32"
+                    f"{self.prefix}: vocab shard [{start}, {end}) not divisible by 16 for packed streams"
                 )
-            out_signs = Parameter(
-                torch.empty(total_out_part // 32, dtype=torch.uint32),
-                requires_grad=False,
-            )
-            os_attrs = dict(extra_weight_attrs)
-            if not is_row_parallel:
-                os_attrs.update(
-                    {"output_dim": 0, "packed_dim": 0, "packed_factor": 32, "pack_factor": 32}
+            start_t = start // 16
+            end_t = end // 16
+            shard_nt = end_t - start_t
+            w = loaded_weight.narrow(1, start_t, shard_nt)
+            if param.shape[0] != w.shape[0] or param.shape[2] != w.shape[2] or shard_nt > param.shape[1]:
+                raise FitqManifestError(
+                    f"{self.prefix}: vocab packed streams shape mismatch "
+                    f"loaded={tuple(w.shape)} vs param={tuple(param.shape)}"
                 )
-            set_weight_attrs(out_signs, os_attrs)
-            layer.register_parameter("out_signs", out_signs)
+            param.data[:, :shard_nt, :].copy_(w)
+            if shard_nt < param.shape[1]:
+                param.data[:, shard_nt:, :].zero_()
 
-    def _make_hetero_streams_loader(self, layer: torch.nn.Module):
+        return _loader
+
+    def _make_vocab_out_signs_loader(self, layer: torch.nn.Module):
+        def _loader(param: Parameter, loaded_weight: torch.Tensor) -> None:
+            si = layer.shard_indices
+            start = si.org_vocab_start_index
+            end = si.org_vocab_end_index
+            if (start % 32) != 0 or (end % 32) != 0:
+                raise FitqManifestError(
+                    f"{self.prefix}: vocab shard [{start}, {end}) not divisible by 32 for out_signs"
+                )
+            start_w = start // 32
+            end_w = end // 32
+            shard_w = end_w - start_w
+            w = loaded_weight.narrow(0, start_w, shard_w)
+            if shard_w > param.shape[0]:
+                raise FitqManifestError(
+                    f"{self.prefix}: vocab out_signs shape mismatch "
+                    f"loaded={tuple(w.shape)} vs param={tuple(param.shape)}"
+                )
+            param.data[:shard_w].copy_(w)
+            if shard_w < param.shape[0]:
+                param.data[shard_w:].zero_()
+
+        return _loader
+
+    def _make_hetero_loader(self, layer: torch.nn.Module, part_name: str):
         def _loader(
             param: Parameter,
             loaded_weight: torch.Tensor,
             loaded_shard_id: object = None,
         ) -> None:
             del param
+            if loaded_shard_id not in self._shard_id_to_idx:
+                raise FitqManifestError(
+                    f"{self.prefix}: unknown loaded_shard_id={loaded_shard_id!r} for {part_name}"
+                )
             idx = self._shard_id_to_idx[loaded_shard_id]
-            target: Parameter = getattr(layer, f"streams_{idx}")
-            tp_rank = getattr(layer, "tp_rank", 0)
-            tp_size = getattr(layer, "tp_size", 1)
+            attr_name = f"{part_name}_{idx}"
+            if not hasattr(layer, attr_name):
+                raise FitqManifestError(
+                    f"{self.prefix}: shard {loaded_shard_id!r} (idx={idx}, kind={self.records[idx].kind!r}) "
+                    f"does not expect part {part_name!r}"
+                )
+            target: Parameter = getattr(layer, attr_name)
             w = loaded_weight
-            if tp_size > 1:
-                shard_nt = target.shape[1]
-                w = w.narrow(1, tp_rank * shard_nt, shard_nt)
-            assert target.shape == w.shape, (
-                f"{self.prefix} shard {loaded_shard_id}: shape {w.shape} != {target.shape}"
-            )
+
+            is_replicated = getattr(layer, "_fitq_is_replicated", False)
+            is_row_parallel = getattr(layer, "_fitq_is_row_parallel", False)
+            tp_size = getattr(layer, "tp_size", 1)
+            tp_rank = getattr(layer, "tp_rank", 0)
+
+            if not is_replicated and tp_size > 1:
+                if is_row_parallel:
+                    if part_name == "streams":
+                        shard_kt = target.shape[0]
+                        w = w.narrow(0, tp_rank * shard_kt, shard_kt)
+                    elif part_name in ("q", "weight"):
+                        shard_k = target.shape[1]
+                        w = w.narrow(1, tp_rank * shard_k, shard_k)
+                    # s_row and out_signs are replicated on RowParallelLinear.
+                else:
+                    if isinstance(layer, QKVParallelLinear) and idx in (1, 2):
+                        kv_replicas = getattr(layer, "num_kv_head_replicas", 1)
+                        shard_rank = tp_rank // kv_replicas
+                    else:
+                        shard_rank = tp_rank
+
+                    if part_name == "streams":
+                        shard_nt = target.shape[1]
+                        w = w.narrow(1, shard_rank * shard_nt, shard_nt)
+                    else:
+                        # q, weight, s_row, out_signs shard along dim 0 (N).
+                        shard_n = target.shape[0]
+                        w = w.narrow(0, shard_rank * shard_n, shard_n)
+
+            if target.shape != w.shape:
+                raise FitqManifestError(
+                    f"{self.prefix} shard {loaded_shard_id!r} ({part_name}): "
+                    f"shape {tuple(w.shape)} != expected {tuple(target.shape)}"
+                )
             target.data.copy_(w)
 
         return _loader
 
+    def _slice_sign_in(
+        self,
+        layer: torch.nn.Module,
+        sign_name: str,
+        device: torch.device,
+    ) -> torch.Tensor:
+        sign_full = self.quant_config.load_sign_tensor(sign_name, device)
+        if layer._fitq_is_row_parallel and getattr(layer, "tp_size", 1) > 1:
+            tp_rank = getattr(layer, "tp_rank", 0)
+            k_part = layer._fitq_input_size_per_partition
+            if (k_part % 32) != 0:
+                raise FitqManifestError(
+                    f"{self.prefix}: RowParallel K_part={k_part} must be multiple of 32 for sign_in"
+                )
+            words = k_part // 32
+            return sign_full[tp_rank * words : (tp_rank + 1) * words].contiguous()
+        return sign_full
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        device = layer.s_row.device
+        if self.is_uniform_fused:
+            device = layer.s_row.device
 
-        # Fold any per-shard unit deltas into s_row for uniform merged packed layers.
-        if (
-            self.kind == "packed"
-            and not self.is_heterogeneous
-            and len(self.records) > 1
-        ):
-            offset = 0
-            for part_n, sub_unit in zip(layer._fitq_output_partition_sizes, self.sub_units):
-                if sub_unit != self.base_unit:
-                    layer.s_row.data[offset : offset + part_n].mul_(sub_unit / self.base_unit)
-                offset += part_n
+            # Fold any per-shard unit deltas into s_row for uniform merged packed layers.
+            if self.kind == "packed" and len(self.records) > 1:
+                offset = 0
+                for part_n, sub_unit in zip(
+                    layer._fitq_output_partition_sizes, self.sub_units
+                ):
+                    if sub_unit != self.base_unit:
+                        layer.s_row.data[offset : offset + part_n].mul_(
+                            sub_unit / self.base_unit
+                        )
+                    offset += part_n
 
-        # Attach sign_in bit vector (sliced per TP rank for RowParallelLinear).
-        if self.rot_in > 1:
-            assert self.sign_in_name is not None
-            sign_full = self.quant_config.load_sign_tensor(self.sign_in_name, device)
-            if layer._fitq_is_row_parallel and getattr(layer, "tp_size", 1) > 1:
-                tp_rank = getattr(layer, "tp_rank", 0)
-                k_part = layer._fitq_input_size_per_partition
-                if (k_part % 32) != 0:
-                    raise FitqManifestError(
-                        f"{self.prefix}: RowParallel K_part={k_part} must be multiple of 32 for sign_in"
-                    )
-                words = k_part // 32
-                sign_local = sign_full[tp_rank * words : (tp_rank + 1) * words].contiguous()
+            # Attach sign_in bit vector (sliced per TP rank for RowParallelLinear).
+            if self.rot_in > 1:
+                assert self.sign_in_name is not None
+                sign_local = self._slice_sign_in(layer, self.sign_in_name, device)
+                layer.register_buffer("fitq_sign_in", sign_local, persistent=False)
             else:
-                sign_local = sign_full
-            layer.register_buffer("fitq_sign_in", sign_local, persistent=False)
+                layer.fitq_sign_in = None
         else:
-            layer.fitq_sign_in = None
+            device = next(p.device for p in layer.parameters())
+            for idx, rec in enumerate(self.records):
+                if rec.kind in ("packed", "plain8") and rec.rot_in > 1:
+                    assert rec.sign_in is not None
+                    sign_local = self._slice_sign_in(layer, rec.sign_in, device)
+                    layer.register_buffer(f"fitq_sign_in_{idx}", sign_local, persistent=False)
+                else:
+                    setattr(layer, f"fitq_sign_in_{idx}", None)
 
     def apply(
         self,
@@ -269,14 +600,14 @@ class FitqLinearMethod(LinearMethodBase):
         out_dtype = x.dtype
         x_2d = x.reshape(-1, orig_shape[-1])
         a8_block = layer._fitq_a8_block_size
-        matmul_dtype = torch.float32 if self.rot_out > 1 else out_dtype
 
-        if self.rot_in > 1:
-            a_i8, scale, s_tok, _ = ops.rot_a8_quant(
-                x_2d, layer.fitq_sign_in, self.rot_in, a8_block
-            )
-            if self.kind == "packed":
-                if not self.is_heterogeneous:
+        if self.is_uniform_fused:
+            matmul_dtype = torch.float32 if self.rot_out > 1 else out_dtype
+            if self.rot_in > 1:
+                a_i8, scale, s_tok, _ = ops.rot_a8_quant(
+                    x_2d, layer.fitq_sign_in, self.rot_in, a8_block
+                )
+                if self.kind == "packed":
                     assert self.base_spec is not None
                     y = ops.packed_matmul(
                         a_i8,
@@ -289,41 +620,13 @@ class FitqLinearMethod(LinearMethodBase):
                         a8_block_size=a8_block,
                         out_dtype=matmul_dtype,
                     )
-                else:
-                    parts: list[torch.Tensor] = []
-                    offset = 0
-                    for idx, (part_n, spec, unit) in enumerate(
-                        zip(
-                            layer._fitq_output_partition_sizes,
-                            self.sub_specs,
-                            self.sub_units,
-                        )
-                    ):
-                        st = getattr(layer, f"streams_{idx}")
-                        sr = layer.s_row[offset : offset + part_n]
-                        parts.append(
-                            ops.packed_matmul(
-                                a_i8,
-                                scale,
-                                s_tok,
-                                st,
-                                sr,
-                                spec.code_id,
-                                unit,
-                                a8_block_size=a8_block,
-                                out_dtype=matmul_dtype,
-                            )
-                        )
-                        offset += part_n
-                    y = torch.cat(parts, dim=1)
-            else:  # plain8
-                y = ops.plain8_a8_matmul(
-                    a_i8, scale, layer.q, layer.s_row, a8_block, matmul_dtype
-                )
-        else:
-            # Unrotated (rot_in == 1): execute in A16 (no dynamic A8).
-            if self.kind == "packed":
-                if not self.is_heterogeneous:
+                else:  # plain8
+                    y = ops.plain8_a8_matmul(
+                        a_i8, scale, layer.q, layer.s_row, a8_block, matmul_dtype
+                    )
+            else:
+                # Unrotated (rot_in == 1): execute in A16 (no dynamic A8).
+                if self.kind == "packed":
                     assert self.base_spec is not None
                     y = ops.packed_a16_matmul(
                         x_2d,
@@ -333,30 +636,85 @@ class FitqLinearMethod(LinearMethodBase):
                         self.base_unit,
                         matmul_dtype,
                     )
-                else:
-                    parts = []
-                    offset = 0
-                    for idx, (part_n, spec, unit) in enumerate(
-                        zip(
-                            layer._fitq_output_partition_sizes,
-                            self.sub_specs,
-                            self.sub_units,
-                        )
-                    ):
-                        st = getattr(layer, f"streams_{idx}")
-                        sr = layer.s_row[offset : offset + part_n]
-                        parts.append(
-                            ops.packed_a16_matmul(
-                                x_2d, st, sr, spec.code_id, unit, matmul_dtype
-                            )
-                        )
-                        offset += part_n
-                    y = torch.cat(parts, dim=1)
-            else:
-                y = ops.plain8_a16_matmul(x_2d, layer.q, layer.s_row, matmul_dtype)
+                else:  # plain8
+                    y = ops.plain8_a16_matmul(x_2d, layer.q, layer.s_row, matmul_dtype)
 
-        if self.rot_out > 1:
-            y = ops.inv_rot_out(y, layer.out_signs, self.rot_out, out_dtype)
+            if self.rot_out > 1:
+                y = ops.inv_rot_out(y, layer.out_signs, self.rot_out, out_dtype)
+        else:
+            # Heterogeneous fused linear: amortize Stage 1 rot_a8_quant across
+            # sub-projections that share identical (rot_in, sign_in).
+            a8_cache: dict[
+                tuple[int, str | None], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+            ] = {}
+            parts: list[torch.Tensor] = []
+            for idx, rec in enumerate(self.records):
+                if rec.kind == "exact":
+                    w = getattr(layer, f"weight_{idx}")
+                    part_y = F.linear(x_2d, w)
+                else:
+                    sub_matmul_dtype = torch.float32 if rec.rot_out > 1 else out_dtype
+                    sr = getattr(layer, f"s_row_{idx}")
+                    if rec.rot_in > 1:
+                        cache_key = (rec.rot_in, rec.sign_in)
+                        cached = a8_cache.get(cache_key)
+                        if cached is None:
+                            sign_in = getattr(layer, f"fitq_sign_in_{idx}")
+                            a_i8, scale, s_tok, _ = ops.rot_a8_quant(
+                                x_2d, sign_in, rec.rot_in, a8_block
+                            )
+                            cached = (a_i8, scale, s_tok)
+                            a8_cache[cache_key] = cached
+                        else:
+                            a_i8, scale, s_tok = cached
+
+                        if rec.kind == "packed":
+                            spec = self.sub_specs[idx]
+                            assert spec is not None
+                            st = getattr(layer, f"streams_{idx}")
+                            part_y = ops.packed_matmul(
+                                a_i8,
+                                scale,
+                                s_tok,
+                                st,
+                                sr,
+                                spec.code_id,
+                                self.sub_units[idx],
+                                a8_block_size=a8_block,
+                                out_dtype=sub_matmul_dtype,
+                            )
+                        else:  # plain8
+                            q = getattr(layer, f"q_{idx}")
+                            part_y = ops.plain8_a8_matmul(
+                                a_i8, scale, q, sr, a8_block, sub_matmul_dtype
+                            )
+                    else:
+                        # Unrotated (rot_in == 1): execute in A16.
+                        if rec.kind == "packed":
+                            spec = self.sub_specs[idx]
+                            assert spec is not None
+                            st = getattr(layer, f"streams_{idx}")
+                            part_y = ops.packed_a16_matmul(
+                                x_2d,
+                                st,
+                                sr,
+                                spec.code_id,
+                                self.sub_units[idx],
+                                sub_matmul_dtype,
+                            )
+                        else:  # plain8
+                            q = getattr(layer, f"q_{idx}")
+                            part_y = ops.plain8_a16_matmul(
+                                x_2d, q, sr, sub_matmul_dtype
+                            )
+
+                    if rec.rot_out > 1:
+                        out_signs = getattr(layer, f"out_signs_{idx}")
+                        part_y = ops.inv_rot_out(
+                            part_y, out_signs, rec.rot_out, out_dtype
+                        )
+                parts.append(part_y)
+            y = torch.cat(parts, dim=1)
 
         if bias is not None:
             y = y + bias

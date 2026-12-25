@@ -16,12 +16,17 @@ from vllm_fitq import ops
 from vllm_fitq.codes import ALL_15_CODE_NAMES, CODE_SPECS
 from vllm_fitq.manifest import FitqManifest, FitqManifestError, compute_weights_sha256_v2
 
-VECTORS_DIR = Path(
-    os.environ.get(
-        "FITQ_VECTORS_V2_DIR",
-        "/home/toybox/fitq_v2_ref/vectors_v2",
-    )
-)
+VECTORS_DIR_ENV = os.environ.get("FITQ_VECTORS_V2_DIR", "").strip()
+VECTORS_DIR = Path(VECTORS_DIR_ENV) if VECTORS_DIR_ENV else None
+
+
+def _require_vectors_dir() -> Path:
+    if VECTORS_DIR is None or not VECTORS_DIR.is_dir():
+        pytest.skip(
+            "Set FITQ_VECTORS_V2_DIR to a Morrowmake/fitq vectors_v2 directory "
+            "to run conformance tests."
+        )
+    return VECTORS_DIR
 
 
 def _rowwise_margin(got: np.ndarray, ref: np.ndarray) -> float:
@@ -35,12 +40,12 @@ def _rowwise_margin(got: np.ndarray, ref: np.ndarray) -> float:
 
 
 def test_manifest_single_sharded_and_normative_vector():
-    assert VECTORS_DIR.is_dir(), f"Missing vectors_v2 at {VECTORS_DIR}"
-    m_single = FitqManifest.from_dir(VECTORS_DIR / "single")
-    m_sharded = FitqManifest.from_dir(VECTORS_DIR / "sharded")
+    vdir = _require_vectors_dir()
+    m_single = FitqManifest.from_dir(vdir / "single")
+    m_sharded = FitqManifest.from_dir(vdir / "sharded")
     assert m_single.weights_sha256 == m_sharded.weights_sha256
 
-    expected = json.loads((VECTORS_DIR / "EXPECTED.json").read_text(encoding="utf-8"))
+    expected = json.loads((vdir / "EXPECTED.json").read_text(encoding="utf-8"))
     assert m_single.weights_sha256 == expected["files"]["single"]["weights_sha256"]
     assert m_sharded.weights_sha256 == expected["files"]["sharded"]["weights_sha256"]
 
@@ -86,7 +91,8 @@ def test_manifest_single_sharded_and_normative_vector():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_e2e_256x512_all_15_codes():
-    e2e_dir = VECTORS_DIR / "e2e_256x512"
+    vdir = _require_vectors_dir()
+    e2e_dir = vdir / "e2e_256x512"
     manifest = FitqManifest.from_dir(e2e_dir)
     exp = json.loads((e2e_dir / "e2e_expected.json").read_text(encoding="utf-8"))
     ref = np.load(e2e_dir / exp["reference_npz"])
@@ -164,6 +170,10 @@ def test_e2e_256x512_all_15_codes():
                 assert np.allclose(y_out_np, ref_y_a8, rtol=1e-5, atol=1e-5), (
                     f"{code} ({regime}): y_a8 max diff = {np.abs(y_out_np - ref_y_a8).max()}"
                 )
+                rot_margin = _rowwise_margin(y_rot_np, ref_y_rot)
+                out_margin = _rowwise_margin(y_out_np, ref_y_a8)
+                assert rot_margin <= 8.0, f"{code} ({regime}): y_rot_a8 rowwise margin = {rot_margin}"
+                assert out_margin <= 8.0, f"{code} ({regime}): y_a8 rowwise margin = {out_margin}"
                 rel_fp32 = float(
                     np.linalg.norm(y_out_np - ref_y_fp32)
                     / max(1e-12, float(np.linalg.norm(ref_y_fp32)))
@@ -174,9 +184,10 @@ def test_e2e_256x512_all_15_codes():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_vectors_v2_single_all_kinds_dequant_and_tables():
     """Verify packed, plain8, int8row, and short-ring packedrow against vectors_v2/single."""
-    single_dir = VECTORS_DIR / "single"
+    vdir = _require_vectors_dir()
+    single_dir = vdir / "single"
     manifest = FitqManifest.from_dir(single_dir)
-    expected = json.loads((VECTORS_DIR / "EXPECTED.json").read_text(encoding="utf-8"))
+    expected = json.loads((vdir / "EXPECTED.json").read_text(encoding="utf-8"))
     exp_tensors = expected["files"]["single"]["tensors"]
     device = torch.device("cuda")
 

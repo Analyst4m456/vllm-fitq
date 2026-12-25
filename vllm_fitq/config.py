@@ -40,6 +40,7 @@ _MERGED_LINEAR_SUBPROJS: dict[str, tuple[str, ...]] = {
     "qkv_proj": ("q_proj", "k_proj", "v_proj"),
     "gate_up_proj": ("gate_proj", "up_proj"),
     "w13": ("w1", "w3"),
+    "fused_qkv_a_proj": ("q_a_proj", "kv_a_proj_with_mqa"),
 }
 
 # Common HF <-> vLLM MoE expert projection aliases (e.g., Mixtral w1/w2/w3 vs gate_proj/down_proj/up_proj).
@@ -95,6 +96,7 @@ class FitqConfig(QuantizationConfig):
 
         self.manifest: FitqManifest | None = None
         self._hf_to_vllm_mapper: WeightsMapper | None = None
+        self._vllm_prefix_to_record: dict[str, FitqTensorRecord] = {}
         self._sign_cpu_cache: dict[str, torch.Tensor] = {}
         self._sign_gpu_cache: dict[tuple[str, torch.device], torch.Tensor] = {}
 
@@ -138,6 +140,7 @@ class FitqConfig(QuantizationConfig):
             allow_partial=self.allow_partial,
             allow_trim=self.allow_trim,
         )
+        self._rebuild_vllm_prefix_map()
         logger.info(
             "Loaded FITQ 2.0 manifest from %s (%d tensors, a8_block_size=%s, weights_sha256=%s)",
             ckpt_dir,
@@ -169,6 +172,33 @@ class FitqConfig(QuantizationConfig):
 
     def apply_vllm_mapper(self, hf_to_vllm_mapper: WeightsMapper) -> None:
         self._hf_to_vllm_mapper = hf_to_vllm_mapper
+        self._rebuild_vllm_prefix_map()
+
+    def _rebuild_vllm_prefix_map(self) -> None:
+        self._vllm_prefix_to_record.clear()
+        if self.manifest is None or self._hf_to_vllm_mapper is None:
+            return
+        map_fn = getattr(self._hf_to_vllm_mapper, "map_name", None) or getattr(
+            self._hf_to_vllm_mapper, "_map_name", None
+        )
+        if map_fn is None:
+            raise AttributeError(
+                f"WeightsMapper {type(self._hf_to_vllm_mapper).__name__} provides "
+                "neither map_name nor _map_name"
+            )
+        for tname, rec in self.manifest.tensors.items():
+            if rec.kind == "signs":
+                continue
+            mapped = map_fn(tname)
+            if not mapped:
+                continue
+            if tname.endswith(".weight") and mapped.endswith(".weight"):
+                mapped_prefix = mapped[: -len(".weight")]
+            elif mapped.endswith(".weight"):
+                mapped_prefix = mapped[: -len(".weight")]
+            else:
+                mapped_prefix = mapped
+            self._vllm_prefix_to_record[mapped_prefix] = rec
 
     # ---- Manifest lookup helpers ----
 
@@ -181,6 +211,9 @@ class FitqConfig(QuantizationConfig):
 
     def _lookup_record(self, prefix: str) -> FitqTensorRecord | None:
         man = self._require_manifest()
+        mapped_rec = self._vllm_prefix_to_record.get(prefix)
+        if mapped_rec is not None:
+            return mapped_rec
         rec = man.get_by_prefix(prefix)
         if rec is not None:
             return rec
@@ -204,16 +237,27 @@ class FitqConfig(QuantizationConfig):
             return [direct]
 
         parent, sep, leaf = prefix.rpartition(".")
+        candidates: list[tuple[str, ...]] = []
+        packed_map = getattr(self, "packed_modules_mapping", None)
+        if isinstance(packed_map, dict) and leaf in packed_map:
+            mapped_subs = packed_map[leaf]
+            if isinstance(mapped_subs, (list, tuple)) and mapped_subs:
+                candidates.append(tuple(mapped_subs))
         if leaf in _MERGED_LINEAR_SUBPROJS:
-            sub_names = _MERGED_LINEAR_SUBPROJS[leaf]
+            fallback_subs = _MERGED_LINEAR_SUBPROJS[leaf]
+            if fallback_subs not in candidates:
+                candidates.append(fallback_subs)
+
+        for sub_names in candidates:
             recs: list[FitqTensorRecord] = []
             for sub in sub_names:
                 sub_prefix = f"{parent}{sep}{sub}" if sep else sub
                 rec = self._lookup_record(sub_prefix)
                 if rec is None:
-                    return None
+                    break
                 recs.append(rec)
-            return recs
+            else:
+                return recs
         return None
 
     def get_linear_format(self, prefix: str) -> Hashable:
@@ -320,13 +364,8 @@ class FitqConfig(QuantizationConfig):
 
         if isinstance(layer, LinearBase):
             recs = self.resolve_linear_records(prefix)
-            if not recs or all(not r.is_quantized_linear for r in recs):
+            if not recs or not any(r.is_quantized_linear for r in recs):
                 return UnquantizedLinearMethod()
-            if any(not r.is_quantized_linear for r in recs):
-                raise FitqManifestError(
-                    f"Fused linear {prefix!r} mixes exact and quantized sub-projections: "
-                    f"{[(r.name, r.kind) for r in recs]}"
-                )
             return FitqLinearMethod(self, recs, prefix)
 
         if isinstance(layer, RoutedExperts):
@@ -334,7 +373,7 @@ class FitqConfig(QuantizationConfig):
             if resolved is None:
                 return UnquantizedFusedMoEMethod(layer.moe_config)
             gate_recs, up_recs, down_recs = resolved
-            if not gate_recs[0].is_quantized_linear and not down_recs[0].is_quantized_linear:
+            if not any(r.is_quantized_linear for r in gate_recs + up_recs + down_recs):
                 return UnquantizedFusedMoEMethod(layer.moe_config)
             return FitqMoEMethod(
                 self,
@@ -347,6 +386,21 @@ class FitqConfig(QuantizationConfig):
 
         if isinstance(layer, VocabParallelEmbedding):
             rec = self._lookup_record(prefix)
+            if (
+                rec is None
+                and isinstance(layer, ParallelLMHead)
+                and self.manifest is not None
+            ):
+                emb_name = self.manifest.names.get("embedding", "")
+                if emb_name:
+                    rec = self.manifest.tensors.get(emb_name)
+                    if rec is None:
+                        emb_prefix = (
+                            emb_name[: -len(".weight")]
+                            if emb_name.endswith(".weight")
+                            else emb_name
+                        )
+                        rec = self._lookup_record(emb_prefix)
             if rec is None or rec.kind == "exact":
                 return UnquantizedEmbeddingMethod()
             if rec.is_quantized_table:

@@ -29,12 +29,15 @@ def _det_bytes(tag: str, nbytes: int) -> bytes:
 
 
 def _write_minimal_tokenizer(out_dir: Path, vocab_size: int) -> dict[str, dict[str, Any]]:
-    vocab = {f"<tok_{i}>": i for i in range(vocab_size)}
-    vocab["<unk>"] = 0
-    vocab["<s>"] = 1
-    vocab["</s>"] = 2
-    vocab["hello"] = 3
-    vocab["world"] = 4
+    vocab = {
+        "<unk>": 0,
+        "<s>": 1,
+        "</s>": 2,
+        "hello": 3,
+        "world": 4,
+    }
+    for i in range(5, vocab_size):
+        vocab[f"<tok_{i}>"] = i
     tok_json = {
         "version": "1.0",
         "truncation": None,
@@ -266,6 +269,38 @@ def _make_packed_entry(
     return name, rec, parts
 
 
+def _make_plain8_entry(
+    name: str,
+    layer: int,
+    role: str,
+    N: int,
+    K: int,
+    sign_in: str | None,
+    rot_in: int = 128,
+    rot_out: int = 128,
+) -> tuple[str, dict[str, Any], dict[str, tuple[str, list[int], bytes]]]:
+    q_u8 = np.frombuffer(_det_bytes(f"p8q:{name}", N * K), dtype=np.uint8).reshape(N, K)
+    s_raw = np.frombuffer(_det_bytes(f"p8s:{name}", N * 4), dtype="<u4")
+    s_row = (np.float32(0.002) + np.float32(0.005) * ((s_raw & 0xFFFF).astype(np.float32) / 65535.0)).astype("<f4")
+    parts: dict[str, tuple[str, list[int], bytes]] = {
+        "u8": (f"{name}.q", "U8", [N, K], q_u8.tobytes()),
+        "s_row": (f"{name}.s_row", "F32", [N], s_row.tobytes()),
+    }
+    if rot_out > 1:
+        osig = np.frombuffer(_det_bytes(f"p8os:{name}", (N // 32) * 4), dtype="<u4")
+        parts["out_signs"] = (f"{name}.out_signs", "U32", [N // 32], osig.tobytes())
+    rec = {
+        "kind": "plain8",
+        "layer": layer,
+        "role": role,
+        "shape": [N, K],
+        "rot_in": rot_in,
+        "rot_out": rot_out,
+        "sign_in": sign_in,
+    }
+    return name, rec, parts
+
+
 def _make_sign_entry(name: str, layer: int, n: int, block: int = 128):
     bits = np.frombuffer(_det_bytes(f"sign:{name}", (n // 32) * 4), dtype="<u4")
     return (
@@ -353,13 +388,22 @@ def _build_tiny_dense_llama_fitq2(ckpt_dir: Path) -> None:
             _make_sign_entry(s_down, l, I, 128),
             _make_exact_bf16(f"model.layers.{l}.input_layernorm.weight", l, "norm", [H], fill=1.0),
             _make_exact_bf16(f"model.layers.{l}.post_attention_layernorm.weight", l, "norm", [H], fill=1.0),
-            # Layer 0 tests uniform QKV (fq4) + heterogeneous gate_up (fq3 vs fq4)!
+            # Layer 0 tests recon_guard mixed QKV (packed fq4 + exact BF16 + plain8)
+            # and mixed-rot_out gate_up (fq3 rot_out=128 vs fq4 rot_out=1)!
             # Layer 1 tests heterogeneous QKV (fq4/fq3/fq5) + uniform gate_up (fq2)!
             _make_packed_entry(f"model.layers.{l}.self_attn.q_proj.weight", l, "attn", H, H, "fq4", s_attn, 128, 128),
-            _make_packed_entry(f"model.layers.{l}.self_attn.k_proj.weight", l, "attn", H, H, "fq4" if l == 0 else "fq3", s_attn, 128, 128),
-            _make_packed_entry(f"model.layers.{l}.self_attn.v_proj.weight", l, "attn", H, H, "fq4" if l == 0 else "fq5", s_attn, 128, 128),
+            (
+                _make_exact_bf16(f"model.layers.{l}.self_attn.k_proj.weight", l, "attn", [H, H])
+                if l == 0
+                else _make_packed_entry(f"model.layers.{l}.self_attn.k_proj.weight", l, "attn", H, H, "fq3", s_attn, 128, 128)
+            ),
+            (
+                _make_plain8_entry(f"model.layers.{l}.self_attn.v_proj.weight", l, "attn", H, H, s_attn, 128, 128)
+                if l == 0
+                else _make_packed_entry(f"model.layers.{l}.self_attn.v_proj.weight", l, "attn", H, H, "fq5", s_attn, 128, 128)
+            ),
             _make_packed_entry(f"model.layers.{l}.self_attn.o_proj.weight", l, "attn", H, H, "fq3", s_o, 128, 1),
-            _make_packed_entry(f"model.layers.{l}.mlp.gate_proj.weight", l, "mlp", I, H, "fq3" if l == 0 else "fq2", s_mlp, 128, 1),
+            _make_packed_entry(f"model.layers.{l}.mlp.gate_proj.weight", l, "mlp", I, H, "fq3" if l == 0 else "fq2", s_mlp, 128, 128 if l == 0 else 1),
             _make_packed_entry(f"model.layers.{l}.mlp.up_proj.weight", l, "mlp", I, H, "fq4" if l == 0 else "fq2", s_mlp, 128, 1),
             _make_packed_entry(f"model.layers.{l}.mlp.down_proj.weight", l, "mlp", H, I, "fq4", s_down, 128, 128),
         ])
@@ -406,12 +450,9 @@ def _build_tiny_moe_mixtral_fitq2(ckpt_dir: Path) -> None:
         s_attn = f"L{l}.in.attn"
         s_o = f"L{l}.in.o"
         s_w13 = f"L{l}.in.moe_w13"
-        s_w2 = f"L{l}.in.moe_w2"
         raw.extend([
             _make_sign_entry(s_attn, l, H, 128),
             _make_sign_entry(s_o, l, H, 128),
-            _make_sign_entry(s_w13, l, H, 128),
-            _make_sign_entry(s_w2, l, I, 128),
             _make_exact_bf16(f"model.layers.{l}.input_layernorm.weight", l, "norm", [H], fill=1.0),
             _make_exact_bf16(f"model.layers.{l}.post_attention_layernorm.weight", l, "norm", [H], fill=1.0),
             _make_exact_bf16(f"model.layers.{l}.block_sparse_moe.gate.weight", l, "router", [n_experts, H]),
@@ -420,12 +461,31 @@ def _build_tiny_moe_mixtral_fitq2(ckpt_dir: Path) -> None:
             _make_packed_entry(f"model.layers.{l}.self_attn.v_proj.weight", l, "attn", H, H, "fq4", s_attn, 128, 128),
             _make_packed_entry(f"model.layers.{l}.self_attn.o_proj.weight", l, "attn", H, H, "fq4", s_o, 128, 1),
         ])
-        for e in range(n_experts):
-            # Layer 0: rot_out=128 on w13 & w2; Layer 1: rot_out=1 on w13 & w2
-            ro = 128 if l == 0 else 1
-            raw.append(_make_packed_entry(f"model.layers.{l}.block_sparse_moe.experts.{e}.w1.weight", l, "expert", I, H, "fq3", s_w13, 128, ro))
-            raw.append(_make_packed_entry(f"model.layers.{l}.block_sparse_moe.experts.{e}.w3.weight", l, "expert", I, H, "fq3", s_w13, 128, ro))
-            raw.append(_make_packed_entry(f"model.layers.{l}.block_sparse_moe.experts.{e}.w2.weight", l, "expert", H, I, "fq3", s_w2, 128, ro))
+        if l == 0:
+            # Layer 0: realistic official FITQ 2.0 MoE layout!
+            # - M2 mixed expert codes (fq2, fq3, fq5, plain8)
+            # - Per-expert distinct w2 sign_in vectors (`L0.in.moe.{e}.down`)
+            # - rot_in=128, rot_out=128
+            raw.append(_make_sign_entry(s_w13, l, H, 128))
+            m2_kinds = ("fq2", "fq3", "fq5", "plain8")
+            for e in range(n_experts):
+                s_w2_e = f"L{l}.in.moe.{e}.down"
+                raw.append(_make_sign_entry(s_w2_e, l, I, 128))
+                ek = m2_kinds[e]
+                if ek == "plain8":
+                    raw.append(_make_plain8_entry(f"model.layers.{l}.block_sparse_moe.experts.{e}.w1.weight", l, "expert", I, H, s_w13, 128, 128))
+                    raw.append(_make_plain8_entry(f"model.layers.{l}.block_sparse_moe.experts.{e}.w3.weight", l, "expert", I, H, s_w13, 128, 128))
+                    raw.append(_make_plain8_entry(f"model.layers.{l}.block_sparse_moe.experts.{e}.w2.weight", l, "expert", H, I, s_w2_e, 128, 128))
+                else:
+                    raw.append(_make_packed_entry(f"model.layers.{l}.block_sparse_moe.experts.{e}.w1.weight", l, "expert", I, H, ek, s_w13, 128, 128))
+                    raw.append(_make_packed_entry(f"model.layers.{l}.block_sparse_moe.experts.{e}.w3.weight", l, "expert", I, H, ek, s_w13, 128, 128))
+                    raw.append(_make_packed_entry(f"model.layers.{l}.block_sparse_moe.experts.{e}.w2.weight", l, "expert", H, I, ek, s_w2_e, 128, 128))
+        else:
+            # Layer 1: unrotated rot_in=1, rot_out=1 (strict FORMAT.md §4 A16 path!)
+            for e in range(n_experts):
+                raw.append(_make_packed_entry(f"model.layers.{l}.block_sparse_moe.experts.{e}.w1.weight", l, "expert", I, H, "fq3", None, 1, 1))
+                raw.append(_make_packed_entry(f"model.layers.{l}.block_sparse_moe.experts.{e}.w3.weight", l, "expert", I, H, "fq3", None, 1, 1))
+                raw.append(_make_packed_entry(f"model.layers.{l}.block_sparse_moe.experts.{e}.w2.weight", l, "expert", H, I, "fq3", None, 1, 1))
 
     _write_fitq2_checkpoint(
         ckpt_dir,
@@ -492,3 +552,168 @@ def test_vllm_moe_mixtral_zero_patch_with_cuda_graph(tmp_path: Path):
     finally:
         del llm
         torch.cuda.empty_cache()
+
+
+def _build_tiny_tied_llama_fitq2(ckpt_dir: Path) -> None:
+    """Tiny Llama with tie_word_embeddings=True and int8row embed_tokens (no lm_head in manifest)."""
+    vocab, H, I, n_layers = 256, 256, 512, 1
+    hf_cfg = {
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "vocab_size": vocab,
+        "hidden_size": H,
+        "intermediate_size": I,
+        "num_hidden_layers": n_layers,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "max_position_embeddings": 512,
+        "rms_norm_eps": 1e-5,
+        "tie_word_embeddings": True,
+        "torch_dtype": "bfloat16",
+    }
+    emb_q = np.frombuffer(_det_bytes("tied_emb:q", vocab * H), dtype=np.uint8).reshape(vocab, H)
+    emb_sc = np.full((vocab,), 0.002, dtype="<f2")
+    raw: list[Any] = [
+        (
+            "model.embed_tokens.weight",
+            {"kind": "int8row", "layer": -1, "role": "embedding", "shape": [vocab, H]},
+            {
+                "u8": ("model.embed_tokens.weight.q", "U8", [vocab, H], emb_q.tobytes()),
+                "scale": ("model.embed_tokens.weight.scales", "F16", [vocab], emb_sc.tobytes()),
+            },
+        ),
+        _make_exact_bf16("model.norm.weight", -1, "norm", [H], fill=1.0),
+        _make_sign_entry("L0.in.attn", 0, H, 128),
+        _make_sign_entry("L0.in.o", 0, H, 128),
+        _make_sign_entry("L0.in.mlp", 0, H, 128),
+        _make_sign_entry("L0.in.down", 0, I, 128),
+        _make_exact_bf16("model.layers.0.input_layernorm.weight", 0, "norm", [H], fill=1.0),
+        _make_exact_bf16("model.layers.0.post_attention_layernorm.weight", 0, "norm", [H], fill=1.0),
+        _make_packed_entry("model.layers.0.self_attn.q_proj.weight", 0, "attn", H, H, "fq4", "L0.in.attn", 128, 128),
+        _make_packed_entry("model.layers.0.self_attn.k_proj.weight", 0, "attn", H, H, "fq4", "L0.in.attn", 128, 128),
+        _make_packed_entry("model.layers.0.self_attn.v_proj.weight", 0, "attn", H, H, "fq4", "L0.in.attn", 128, 128),
+        _make_packed_entry("model.layers.0.self_attn.o_proj.weight", 0, "attn", H, H, "fq3", "L0.in.o", 128, 1),
+        _make_packed_entry("model.layers.0.mlp.gate_proj.weight", 0, "mlp", I, H, "fq3", "L0.in.mlp", 128, 1),
+        _make_packed_entry("model.layers.0.mlp.up_proj.weight", 0, "mlp", I, H, "fq3", "L0.in.mlp", 128, 1),
+        _make_packed_entry("model.layers.0.mlp.down_proj.weight", 0, "mlp", H, I, "fq4", "L0.in.down", 128, 128),
+    ]
+    _write_fitq2_checkpoint(
+        ckpt_dir,
+        hf_cfg,
+        raw,
+        {
+            "embedding": "model.embed_tokens.weight",
+            "experts": "mlp",
+            "head": "model.embed_tokens.weight",
+            "layers": "model.layers.",
+        },
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_vllm_tied_embedding_llama_with_cuda_graph(tmp_path: Path):
+    from vllm import LLM, SamplingParams
+
+    ckpt_dir = tmp_path / "tiny_tied_llama_fitq2"
+    _build_tiny_tied_llama_fitq2(ckpt_dir)
+
+    llm = LLM(
+        model=str(ckpt_dir),
+        dtype="bfloat16",
+        max_model_len=128,
+        gpu_memory_utilization=0.08,
+        enforce_eager=False,
+    )
+    try:
+        outs = llm.generate(
+            ["hello world"],
+            SamplingParams(temperature=0.0, max_tokens=6),
+        )
+        assert len(outs) == 1
+        assert len(outs[0].outputs[0].token_ids) > 0
+    finally:
+        del llm
+        torch.cuda.empty_cache()
+
+
+def test_config_mla_mapper_gqa_and_vocab_packed_loaders(tmp_path: Path):
+    """Unit tests for DeepSeek MLA fused_qkv_a_proj, apply_vllm_mapper, GQA KV replication, and vocab packed loader."""
+    from types import SimpleNamespace
+    from vllm.model_executor.layers.linear import QKVParallelLinear
+    from vllm.model_executor.models.utils import WeightsMapper
+    from vllm_fitq.config import FitqConfig
+    from vllm_fitq.linear import FitqLinearMethod
+
+    ckpt_dir = tmp_path / "mla_mapper_ckpt"
+    H = 256
+    hf_cfg = {
+        "model_type": "deepseek_v2",
+        "vocab_size": 256,
+        "hidden_size": H,
+    }
+    raw = [
+        _make_sign_entry("L0.in.qkv_a", 0, H, 128),
+        _make_packed_entry("language_model.model.layers.0.self_attn.q_a_proj.weight", 0, "attn", 128, H, "fq4", "L0.in.qkv_a", 128, 1),
+        _make_packed_entry("language_model.model.layers.0.self_attn.kv_a_proj_with_mqa.weight", 0, "attn", 128, H, "fq3", "L0.in.qkv_a", 128, 1),
+        _make_packed_entry("lm_head.weight", -1, "head", 256, H, "fq4", "L0.in.qkv_a", 128, 128),
+    ]
+    _write_fitq2_checkpoint(
+        ckpt_dir,
+        hf_cfg,
+        raw,
+        {
+            "embedding": "language_model.model.embed_tokens.weight",
+            "experts": "mlp.experts",
+            "head": "lm_head.weight",
+            "layers": "language_model.model.layers.",
+        },
+    )
+
+    cfg = FitqConfig()
+    cfg.maybe_update_config(str(ckpt_dir))
+
+    # 1. apply_vllm_mapper remaps HF prefix -> vLLM prefix
+    mapper = WeightsMapper(orig_to_new_prefix={"language_model.model.": "vllm_lm."})
+    cfg.apply_vllm_mapper(mapper)
+    recs = cfg.resolve_linear_records("vllm_lm.layers.0.self_attn.fused_qkv_a_proj")
+    assert recs is not None and len(recs) == 2
+    assert recs[0].code == "fq4" and recs[1].code == "fq3"
+
+    # 2. GQA hetero loader with tp_size=4, num_kv_head_replicas=2 (no OOB on tp_rank=2,3!)
+    q_rec, kv_rec = recs[0], recs[1]
+    method = FitqLinearMethod(cfg, [q_rec, kv_rec, kv_rec], "test.qkv")
+
+    class _DummyQKV(QKVParallelLinear):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.tp_size = 4
+            self.tp_rank = 3
+            self.num_kv_head_replicas = 2
+            self._fitq_is_replicated = False
+            self._fitq_is_row_parallel = False
+
+    dummy_qkv = _DummyQKV()
+    # Full k weight has only 2 TP shards (4 // 2 = 2 replicas); tp_rank=3 must select kv shard 3//2 = 1!
+    full_k_streams = torch.arange(16 * 8 * CODE_SPECS["fq3"].W, dtype=torch.int32).view(16, 8, CODE_SPECS["fq3"].W).to(torch.uint32)
+    dummy_qkv.register_parameter("streams_1", torch.nn.Parameter(torch.empty(16, 4, CODE_SPECS["fq3"].W, dtype=torch.uint32), requires_grad=False))
+    loader = method._make_hetero_loader(dummy_qkv, "streams")
+    loader(torch.nn.Parameter(torch.empty(0), requires_grad=False), full_k_streams, "k")
+    assert torch.equal(dummy_qkv.streams_1.data, full_k_streams[:, 4:8, :])
+
+    # 3. ParallelLMHead packed streams & out_signs custom vocab loaders with vocab padding
+    lm_rec = cfg._lookup_record("lm_head")
+    assert lm_rec is not None
+    lm_method = FitqLinearMethod(cfg, [lm_rec], "lm_head")
+    dummy_lm = torch.nn.Module()
+    dummy_lm.shard_indices = SimpleNamespace(org_vocab_start_index=128, org_vocab_end_index=256)
+    p_streams = torch.nn.Parameter(torch.full((16, 12, CODE_SPECS["fq4"].W), 99, dtype=torch.uint32), requires_grad=False)
+    full_lm_streams = torch.arange(16 * 16 * CODE_SPECS["fq4"].W, dtype=torch.int32).view(16, 16, CODE_SPECS["fq4"].W).to(torch.uint32)
+    lm_method._make_vocab_streams_loader(dummy_lm)(p_streams, full_lm_streams)
+    assert torch.equal(p_streams.data[:, :8, :], full_lm_streams[:, 8:16, :])
+    assert torch.all(p_streams.data[:, 8:, :] == 0)
+
+    p_os = torch.nn.Parameter(torch.full((6,), 77, dtype=torch.uint32), requires_grad=False)
+    full_os = torch.arange(8, dtype=torch.int32).to(torch.uint32)
+    lm_method._make_vocab_out_signs_loader(dummy_lm)(p_os, full_os)
+    assert torch.equal(p_os.data[:4], full_os[4:8])
+    assert torch.all(p_os.data[4:] == 0)

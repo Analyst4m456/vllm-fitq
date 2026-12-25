@@ -25,6 +25,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("rot_a8_quant", &vllm_fitq::rot_a8_quant,
         "Stage 1: sign_in + Sylvester FWHT + block-128 dynamic A8 + S_tok");
 
+  m.def("moe_rot_a8_quant", &vllm_fitq::moe_rot_a8_quant,
+        "Stage 1 (MoE): per-expert sign_in + Sylvester FWHT + block-128 dynamic A8 + S_tok");
+
   m.def("inv_rot_out",
         [](const torch::Tensor& y_rot, const std::optional<torch::Tensor>& out_signs,
            int64_t rot_out, int64_t out_dtype_code) {
@@ -112,6 +115,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         },
         "Full dequantize of packedrow table");
 
+  m.def("int8row_matmul",
+        [](const torch::Tensor& x, const torch::Tensor& q_u8, const torch::Tensor& scales,
+           int64_t out_dtype_code) {
+          return vllm_fitq::int8row_matmul(
+              x, q_u8, scales, decode_dtype_code(out_dtype_code));
+        },
+        "On-the-fly int8row LM-head matmul (zero multi-GB temp allocation)");
+
+  m.def("packedrow_matmul",
+        [](const torch::Tensor& x, const torch::Tensor& streams, const torch::Tensor& scales,
+           int64_t d, int64_t code_id, double unit, int64_t out_dtype_code) {
+          return vllm_fitq::packedrow_matmul(
+              x, streams, scales, d, code_id, unit, decode_dtype_code(out_dtype_code));
+        },
+        "On-the-fly packedrow LM-head matmul (zero multi-GB temp allocation)");
+
   m.def("moe_packed_gemm",
         [](const torch::Tensor& a_i8, const torch::Tensor& scale, const torch::Tensor& s_tok,
            const torch::Tensor& streams, const torch::Tensor& s_row,
@@ -128,4 +147,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
               decode_dtype_code(out_dtype_code));
         },
         "Grouped MoE GEMV/MMA kernel (CUDA Graph safe)");
+
+  m.def("moe_packed_gemm_mixed_into", &vllm_fitq::moe_packed_gemm_mixed_into,
+        "Grouped MoE mixed-code GEMV/MMA writing in-place into out (CUDA Graph safe)");
+
+  m.def("moe_packed_a16_gemm_into", &vllm_fitq::moe_packed_a16_gemm_into,
+        "Grouped MoE unrotated A16 packed GEMM writing in-place into out (rot_in == 1)");
+
+  m.def("moe_plain8_gemm_into", &vllm_fitq::moe_plain8_gemm_into,
+        "Grouped MoE plain8 A8/A16 GEMM writing in-place into out (CUDA Graph safe)");
 }

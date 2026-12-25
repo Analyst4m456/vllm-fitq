@@ -56,6 +56,36 @@ def _fake_rot_a8_quant(
     )
 
 
+@torch.library.custom_op("vllm_fitq::moe_rot_a8_quant", mutates_args=())
+def _op_moe_rot_a8_quant(
+    x: torch.Tensor,
+    sign_in: torch.Tensor,
+    expert_per_row: torch.Tensor,
+    rot_in: int,
+    a8_block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _C.moe_rot_a8_quant(x, sign_in, expert_per_row, rot_in, a8_block_size)
+
+
+@_op_moe_rot_a8_quant.register_fake
+def _fake_moe_rot_a8_quant(
+    x: torch.Tensor,
+    sign_in: torch.Tensor,
+    expert_per_row: torch.Tensor,
+    rot_in: int,
+    a8_block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    M, K = x.shape
+    eff_a8 = K if a8_block_size <= 0 else a8_block_size
+    nb = K // eff_a8
+    return (
+        torch.empty((M, K), device=x.device, dtype=torch.int8),
+        torch.empty((M, nb), device=x.device, dtype=torch.float32),
+        torch.empty((M,), device=x.device, dtype=torch.float32),
+        torch.empty((M, nb), device=x.device, dtype=torch.int32),
+    )
+
+
 @torch.library.custom_op("vllm_fitq::inv_rot_out", mutates_args=())
 def _op_inv_rot_out(
     y_rot: torch.Tensor,
@@ -275,6 +305,88 @@ def _fake_embedding_packedrow(
     )
 
 
+@torch.library.custom_op("vllm_fitq::dequant_packedrow", mutates_args=())
+def _op_dequant_packedrow(
+    streams: torch.Tensor,
+    scales: torch.Tensor,
+    d: int,
+    code_id: int,
+    unit: float,
+    out_dtype_code: int,
+) -> torch.Tensor:
+    return _C.dequant_packedrow(streams, scales, d, code_id, unit, out_dtype_code)
+
+
+@_op_dequant_packedrow.register_fake
+def _fake_dequant_packedrow(
+    streams: torch.Tensor,
+    scales: torch.Tensor,
+    d: int,
+    code_id: int,
+    unit: float,
+    out_dtype_code: int,
+) -> torch.Tensor:
+    return torch.empty(
+        (streams.shape[0], d),
+        device=streams.device,
+        dtype=_CODE_TO_DTYPE[out_dtype_code],
+    )
+
+
+@torch.library.custom_op("vllm_fitq::int8row_matmul", mutates_args=())
+def _op_int8row_matmul(
+    x: torch.Tensor,
+    q_u8: torch.Tensor,
+    scales: torch.Tensor,
+    out_dtype_code: int,
+) -> torch.Tensor:
+    return _C.int8row_matmul(x, q_u8, scales, out_dtype_code)
+
+
+@_op_int8row_matmul.register_fake
+def _fake_int8row_matmul(
+    x: torch.Tensor,
+    q_u8: torch.Tensor,
+    scales: torch.Tensor,
+    out_dtype_code: int,
+) -> torch.Tensor:
+    return torch.empty(
+        (x.shape[0], q_u8.shape[0]),
+        device=x.device,
+        dtype=_CODE_TO_DTYPE[out_dtype_code],
+    )
+
+
+@torch.library.custom_op("vllm_fitq::packedrow_matmul", mutates_args=())
+def _op_packedrow_matmul(
+    x: torch.Tensor,
+    streams: torch.Tensor,
+    scales: torch.Tensor,
+    d: int,
+    code_id: int,
+    unit: float,
+    out_dtype_code: int,
+) -> torch.Tensor:
+    return _C.packedrow_matmul(x, streams, scales, d, code_id, unit, out_dtype_code)
+
+
+@_op_packedrow_matmul.register_fake
+def _fake_packedrow_matmul(
+    x: torch.Tensor,
+    streams: torch.Tensor,
+    scales: torch.Tensor,
+    d: int,
+    code_id: int,
+    unit: float,
+    out_dtype_code: int,
+) -> torch.Tensor:
+    return torch.empty(
+        (x.shape[0], streams.shape[0]),
+        device=x.device,
+        dtype=_CODE_TO_DTYPE[out_dtype_code],
+    )
+
+
 @torch.library.custom_op("vllm_fitq::moe_packed_gemm", mutates_args=())
 def _op_moe_packed_gemm(
     a_i8: torch.Tensor,
@@ -344,6 +456,198 @@ def _fake_moe_packed_gemm(
     )
 
 
+@torch.library.custom_op("vllm_fitq::moe_packed_gemm_mixed_into", mutates_args=("out",))
+def _op_moe_packed_gemm_mixed_into(
+    out: torch.Tensor,
+    a_i8: torch.Tensor,
+    scale: torch.Tensor,
+    s_tok: torch.Tensor,
+    streams_flat: torch.Tensor,
+    expert_stream_offsets: torch.Tensor,
+    expert_code_ids: torch.Tensor,
+    s_row: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    num_valid_tokens: int,
+    top_k: int,
+    a_row_div: int,
+    block_size: int,
+    target_code_id: int,
+    unit: float,
+    a8_block_size: int,
+) -> None:
+    _C.moe_packed_gemm_mixed_into(
+        out,
+        a_i8,
+        scale,
+        s_tok,
+        streams_flat,
+        expert_stream_offsets,
+        expert_code_ids,
+        s_row,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        topk_weights,
+        num_valid_tokens,
+        top_k,
+        a_row_div,
+        block_size,
+        target_code_id,
+        unit,
+        a8_block_size,
+    )
+
+
+@_op_moe_packed_gemm_mixed_into.register_fake
+def _fake_moe_packed_gemm_mixed_into(
+    out: torch.Tensor,
+    a_i8: torch.Tensor,
+    scale: torch.Tensor,
+    s_tok: torch.Tensor,
+    streams_flat: torch.Tensor,
+    expert_stream_offsets: torch.Tensor,
+    expert_code_ids: torch.Tensor,
+    s_row: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    num_valid_tokens: int,
+    top_k: int,
+    a_row_div: int,
+    block_size: int,
+    target_code_id: int,
+    unit: float,
+    a8_block_size: int,
+) -> None:
+    return None
+
+
+@torch.library.custom_op("vllm_fitq::moe_packed_a16_gemm_into", mutates_args=("out",))
+def _op_moe_packed_a16_gemm_into(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    streams: torch.Tensor,
+    expert_stream_offsets: torch.Tensor | None,
+    expert_code_ids: torch.Tensor | None,
+    s_row: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    num_valid_tokens: int,
+    top_k: int,
+    a_row_div: int,
+    block_size: int,
+    target_code_id: int,
+    unit: float,
+) -> None:
+    _C.moe_packed_a16_gemm_into(
+        out,
+        x,
+        streams,
+        expert_stream_offsets,
+        expert_code_ids,
+        s_row,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        topk_weights,
+        num_valid_tokens,
+        top_k,
+        a_row_div,
+        block_size,
+        target_code_id,
+        unit,
+    )
+
+
+@_op_moe_packed_a16_gemm_into.register_fake
+def _fake_moe_packed_a16_gemm_into(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    streams: torch.Tensor,
+    expert_stream_offsets: torch.Tensor | None,
+    expert_code_ids: torch.Tensor | None,
+    s_row: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    num_valid_tokens: int,
+    top_k: int,
+    a_row_div: int,
+    block_size: int,
+    target_code_id: int,
+    unit: float,
+) -> None:
+    return None
+
+
+@torch.library.custom_op("vllm_fitq::moe_plain8_gemm_into", mutates_args=("out",))
+def _op_moe_plain8_gemm_into(
+    out: torch.Tensor,
+    a_or_x: torch.Tensor,
+    scale: torch.Tensor | None,
+    q_u8: torch.Tensor,
+    expert_q_offsets: torch.Tensor | None,
+    expert_code_ids: torch.Tensor | None,
+    s_row: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    num_valid_tokens: int,
+    top_k: int,
+    a_row_div: int,
+    block_size: int,
+    a8_block_size: int,
+) -> None:
+    _C.moe_plain8_gemm_into(
+        out,
+        a_or_x,
+        scale,
+        q_u8,
+        expert_q_offsets,
+        expert_code_ids,
+        s_row,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        topk_weights,
+        num_valid_tokens,
+        top_k,
+        a_row_div,
+        block_size,
+        a8_block_size,
+    )
+
+
+@_op_moe_plain8_gemm_into.register_fake
+def _fake_moe_plain8_gemm_into(
+    out: torch.Tensor,
+    a_or_x: torch.Tensor,
+    scale: torch.Tensor | None,
+    q_u8: torch.Tensor,
+    expert_q_offsets: torch.Tensor | None,
+    expert_code_ids: torch.Tensor | None,
+    s_row: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    num_valid_tokens: int,
+    top_k: int,
+    a_row_div: int,
+    block_size: int,
+    a8_block_size: int,
+) -> None:
+    return None
+
+
 # ---- Clean Python facade ----
 
 def rot_a8_quant(
@@ -353,6 +657,16 @@ def rot_a8_quant(
     a8_block_size: int = 128,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return _op_rot_a8_quant(x, sign_in, rot_in, a8_block_size)
+
+
+def moe_rot_a8_quant(
+    x: torch.Tensor,
+    sign_in: torch.Tensor,
+    expert_per_row: torch.Tensor,
+    rot_in: int,
+    a8_block_size: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _op_moe_rot_a8_quant(x, sign_in, expert_per_row, rot_in, a8_block_size)
 
 
 def inv_rot_out(
@@ -467,7 +781,32 @@ def dequant_packedrow(
     unit: float,
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
-    return _C.dequant_packedrow(streams, scales, d, code_id, unit, dtype_to_code(out_dtype))
+    return _op_dequant_packedrow(
+        streams, scales, d, code_id, unit, dtype_to_code(out_dtype)
+    )
+
+
+def int8row_matmul(
+    x: torch.Tensor,
+    q_u8: torch.Tensor,
+    scales: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    return _op_int8row_matmul(x, q_u8, scales, dtype_to_code(out_dtype))
+
+
+def packedrow_matmul(
+    x: torch.Tensor,
+    streams: torch.Tensor,
+    scales: torch.Tensor,
+    d: int,
+    code_id: int,
+    unit: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    return _op_packedrow_matmul(
+        x, streams, scales, d, code_id, unit, dtype_to_code(out_dtype)
+    )
 
 
 def dequant_packed_weight(
@@ -525,4 +864,124 @@ def moe_packed_gemm(
         unit,
         a8_block_size,
         dtype_to_code(out_dtype),
+    )
+
+
+def moe_packed_gemm_mixed_into(
+    out: torch.Tensor,
+    a_i8: torch.Tensor,
+    scale: torch.Tensor,
+    s_tok: torch.Tensor,
+    streams_flat: torch.Tensor,
+    expert_stream_offsets: torch.Tensor,
+    expert_code_ids: torch.Tensor,
+    s_row: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    num_valid_tokens: int,
+    top_k: int,
+    a_row_div: int,
+    block_size: int,
+    target_code_id: int,
+    unit: float,
+    a8_block_size: int = 128,
+) -> None:
+    _op_moe_packed_gemm_mixed_into(
+        out,
+        a_i8,
+        scale,
+        s_tok,
+        streams_flat,
+        expert_stream_offsets,
+        expert_code_ids,
+        s_row,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        topk_weights,
+        num_valid_tokens,
+        top_k,
+        a_row_div,
+        block_size,
+        target_code_id,
+        unit,
+        a8_block_size,
+    )
+
+
+def moe_packed_a16_gemm_into(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    streams: torch.Tensor,
+    expert_stream_offsets: torch.Tensor | None,
+    expert_code_ids: torch.Tensor | None,
+    s_row: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    num_valid_tokens: int,
+    top_k: int,
+    a_row_div: int,
+    block_size: int,
+    target_code_id: int,
+    unit: float,
+) -> None:
+    _op_moe_packed_a16_gemm_into(
+        out,
+        x,
+        streams,
+        expert_stream_offsets,
+        expert_code_ids,
+        s_row,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        topk_weights,
+        num_valid_tokens,
+        top_k,
+        a_row_div,
+        block_size,
+        target_code_id,
+        unit,
+    )
+
+
+def moe_plain8_gemm_into(
+    out: torch.Tensor,
+    a_or_x: torch.Tensor,
+    scale: torch.Tensor | None,
+    q_u8: torch.Tensor,
+    expert_q_offsets: torch.Tensor | None,
+    expert_code_ids: torch.Tensor | None,
+    s_row: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    num_valid_tokens: int,
+    top_k: int,
+    a_row_div: int,
+    block_size: int,
+    a8_block_size: int = 128,
+) -> None:
+    _op_moe_plain8_gemm_into(
+        out,
+        a_or_x,
+        scale,
+        q_u8,
+        expert_q_offsets,
+        expert_code_ids,
+        s_row,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        topk_weights,
+        num_valid_tokens,
+        top_k,
+        a_row_div,
+        block_size,
+        a8_block_size,
     )

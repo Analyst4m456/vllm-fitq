@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-import torch.nn.functional as F
 from torch.nn import Parameter
 
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
@@ -90,12 +89,17 @@ class FitqEmbeddingMethod(QuantizeMethodBase):
         self,
         layer: torch.nn.Module,
         embed_tokens: torch.nn.Module,
-    ) -> None:
+    ) -> torch.nn.Module:
         layer.scales = embed_tokens.scales
         if self.kind == "int8row":
             layer.q = embed_tokens.q
         else:
             layer.streams = embed_tokens.streams
+        if hasattr(embed_tokens, "_fitq_embed_dim"):
+            layer._fitq_embed_dim = embed_tokens._fitq_embed_dim
+        if hasattr(embed_tokens, "_fitq_out_dtype"):
+            layer._fitq_out_dtype = embed_tokens._fitq_out_dtype
+        return layer
 
     def embedding(
         self, layer: torch.nn.Module, input_: torch.Tensor
@@ -120,13 +124,15 @@ class FitqEmbeddingMethod(QuantizeMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # Used by ParallelLMHead for logits projection.
+        # Used by ParallelLMHead for fused logits projection without full-table dequant.
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
         if self.kind == "int8row":
-            w = (layer.q.to(torch.float32) - 128.0) * layer.scales.to(torch.float32).unsqueeze(1)
-            w = w.to(x.dtype)
+            out = ops.int8row_matmul(x_2d, layer.q, layer.scales, x.dtype)
         else:
             assert self.spec is not None
-            w = ops.dequant_packedrow(
+            out = ops.packedrow_matmul(
+                x_2d,
                 layer.streams,
                 layer.scales,
                 layer._fitq_embed_dim,
@@ -134,4 +140,6 @@ class FitqEmbeddingMethod(QuantizeMethodBase):
                 self.unit,
                 x.dtype,
             )
-        return F.linear(x, w, bias)
+        if bias is not None:
+            out = out + bias
+        return out.reshape(*orig_shape[:-1], out.shape[-1])

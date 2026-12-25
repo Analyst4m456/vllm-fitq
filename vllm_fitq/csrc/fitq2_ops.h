@@ -16,6 +16,16 @@ rot_a8_quant(
     int64_t rot_in,
     int64_t a8_block_size);
 
+// Stage 1 (MoE indexed variant): per-expert sign_in [E_local, ceil(K/32)] + FWHT + A8 + S_tok.
+// Rows with expert_per_row[m] < 0 (or >= E_local) are cleanly zeroed (EP non-local slots).
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+moe_rot_a8_quant(
+    const torch::Tensor& x,
+    const torch::Tensor& sign_in,
+    const torch::Tensor& expert_per_row,
+    int64_t rot_in,
+    int64_t a8_block_size);
+
 // Stage 4: normalized Sylvester FWHT (block rot_out) + out_signs flip -> cast to out_dtype.
 torch::Tensor inv_rot_out(
     const torch::Tensor& y_rot,
@@ -107,6 +117,22 @@ torch::Tensor dequant_packedrow(
     double unit,
     c10::ScalarType out_dtype);
 
+// On-the-fly LM-head matmul for int8row and packedrow (zero multi-GB temp allocation).
+torch::Tensor int8row_matmul(
+    const torch::Tensor& x,
+    const torch::Tensor& q_u8,
+    const torch::Tensor& scales,
+    c10::ScalarType out_dtype);
+
+torch::Tensor packedrow_matmul(
+    const torch::Tensor& x,
+    const torch::Tensor& streams,
+    const torch::Tensor& scales,
+    int64_t d,
+    int64_t code_id,
+    double unit,
+    c10::ScalarType out_dtype);
+
 // Stage 2+3 Regime B (prefill / batch, M > 8): sm_80+ mma.sync.m16n8k32 INT8 Tensor Core GEMM.
 torch::Tensor packed_gemm_mma(
     const torch::Tensor& a_i8,
@@ -138,5 +164,66 @@ torch::Tensor moe_packed_gemm(
     double unit,
     int64_t a8_block_size,
     c10::ScalarType out_dtype);
+
+// Grouped MoE mixed-code GEMV/MMA writing in-place into `out` [num_valid_slots, N].
+// Processes only blocks whose expert_code_ids[expert_id] == target_code_id.
+void moe_packed_gemm_mixed_into(
+    torch::Tensor out,
+    const torch::Tensor& a_i8,
+    const torch::Tensor& scale,
+    const torch::Tensor& s_tok,
+    const torch::Tensor& streams_flat,
+    const torch::Tensor& expert_stream_offsets,
+    const torch::Tensor& expert_code_ids,
+    const torch::Tensor& s_row,
+    const torch::Tensor& sorted_token_ids,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& num_tokens_post_padded,
+    const std::optional<torch::Tensor>& topk_weights,
+    int64_t num_valid_tokens,
+    int64_t top_k,
+    int64_t a_row_div,
+    int64_t block_size,
+    int64_t target_code_id,
+    double unit,
+    int64_t a8_block_size);
+
+// Grouped MoE unrotated A16 packed GEMM (rot_in == 1, FORMAT.md §4) writing in-place into `out`.
+void moe_packed_a16_gemm_into(
+    torch::Tensor out,
+    const torch::Tensor& x,
+    const torch::Tensor& streams,
+    const std::optional<torch::Tensor>& expert_stream_offsets,
+    const std::optional<torch::Tensor>& expert_code_ids,
+    const torch::Tensor& s_row,
+    const torch::Tensor& sorted_token_ids,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& num_tokens_post_padded,
+    const std::optional<torch::Tensor>& topk_weights,
+    int64_t num_valid_tokens,
+    int64_t top_k,
+    int64_t a_row_div,
+    int64_t block_size,
+    int64_t target_code_id,
+    double unit);
+
+// Grouped MoE plain8 GEMM (A8 when scale is present, A16 when nullopt) writing in-place into `out`.
+void moe_plain8_gemm_into(
+    torch::Tensor out,
+    const torch::Tensor& a_or_x,
+    const std::optional<torch::Tensor>& scale,
+    const torch::Tensor& q_u8,
+    const std::optional<torch::Tensor>& expert_q_offsets,
+    const std::optional<torch::Tensor>& expert_code_ids,
+    const torch::Tensor& s_row,
+    const torch::Tensor& sorted_token_ids,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& num_tokens_post_padded,
+    const std::optional<torch::Tensor>& topk_weights,
+    int64_t num_valid_tokens,
+    int64_t top_k,
+    int64_t a_row_div,
+    int64_t block_size,
+    int64_t a8_block_size);
 
 }  // namespace vllm_fitq
