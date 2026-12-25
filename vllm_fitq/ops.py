@@ -18,7 +18,7 @@ _DTYPE_TO_CODE: dict[torch.dtype, int] = {
 _CODE_TO_DTYPE: dict[int, torch.dtype] = {v: k for k, v in _DTYPE_TO_CODE.items()}
 
 # Default decode->prefill MMA crossover threshold (Regime A vs Regime B).
-DEFAULT_MMA_THRESHOLD = 8
+DEFAULT_MMA_THRESHOLD = 4
 
 
 def dtype_to_code(dtype: torch.dtype) -> int:

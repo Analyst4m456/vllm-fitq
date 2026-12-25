@@ -145,6 +145,15 @@ torch::Tensor packed_gemm_mma(
     int64_t a8_block_size,
     c10::ScalarType out_dtype);
 
+// Internal helper: sm_80+ INT8 Tensor Core GEMM for plain8_a8 (returns nullopt if shape/alignment ineligible).
+std::optional<torch::Tensor> plain8_a8_mma_try(
+    const torch::Tensor& a_i8,
+    const torch::Tensor& scale,
+    const torch::Tensor& q_u8,
+    const torch::Tensor& s_row,
+    int64_t eff_a8,
+    c10::ScalarType out_dtype);
+
 // Grouped MoE GEMV/GEMM (M1 uniform code per MoE layer, CUDA Graph compatible, zero host sync).
 torch::Tensor moe_packed_gemm(
     const torch::Tensor& a_i8,

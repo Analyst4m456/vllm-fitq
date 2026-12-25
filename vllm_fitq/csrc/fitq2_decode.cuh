@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Clean-room FITQ 2.0 15-code LUT-free trellis unpacker (`FORMAT.md` v2.0 §2-§3).
+//
+// P1 optimizations:
+// - Branchless `extract_tile_fine<FQ5>` (0 branches, single LOP3+AND, bit-exact).
+// - Compile-time `kFitqK0Val` / `kFitqK1Val` eliminating __constant__ bank replays.
+// - Half-warp register + `__shfl_sync` coarse decode + row-hoisted pre-scaled fine
+//   extraction (`decode_tile_row_shfl`) across all 15 codes (1 LDS.32 + 1 SHFL for
+//   kKSc=8/kL=32 codes fq2/3/4/5/6, 0 smem bank conflicts, ITS-safe half_mask).
 #pragma once
 
 #include <cuda_runtime.h>
@@ -34,13 +41,24 @@ enum FitqFamily : int {
   FAM_Q4       = 5,
 };
 
-// Frozen FITQ 2.0 hash multipliers (FORMAT.md §2).
-__device__ __constant__ static const uint32_t kFitqK0[4] = {
-    0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u,
-};
-__device__ __constant__ static const uint32_t kFitqK1[4] = {
-    0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u,
-};
+// Frozen FITQ 2.0 hash multipliers (FORMAT.md §2) as compile-time immediates (0 LDC replay).
+__host__ __device__ __forceinline__ constexpr uint32_t fitq_k0_val(int phase) {
+  return (phase & 2) ? ((phase & 1) ? 0xED744423u : 0x67BC822Du)
+                     : ((phase & 1) ? 0x56A38BFBu : 0xA4B0A0D3u);
+}
+
+__host__ __device__ __forceinline__ constexpr uint32_t fitq_k1_val(int phase) {
+  return (phase & 2) ? ((phase & 1) ? 0x6764AA37u : 0x30541CA5u)
+                     : ((phase & 1) ? 0xE0A3BAE7u : 0xCA260199u);
+}
+
+__device__ __forceinline__ uint32_t fitq_k0_dyn(int phase) {
+  return fitq_k0_val(phase);
+}
+
+__device__ __forceinline__ uint32_t fitq_k1_dyn(int phase) {
+  return fitq_k1_val(phase);
+}
 
 template <int CodeId>
 struct FitqCodeTraits;
@@ -129,6 +147,7 @@ __device__ __forceinline__ uint32_t extract_tile_state(
 }
 
 // Extract the 4-lane planar fine uint32 word for step `t` (`V == 4`, `f_bits in 1..4`).
+// Branchless for all f_bits including kFBits == 3 (fq5).
 template <int CodeId>
 __device__ __forceinline__ uint32_t extract_tile_fine(
     const uint32_t* __restrict__ wf, int t) {
@@ -142,18 +161,15 @@ __device__ __forceinline__ uint32_t extract_tile_fine(
   } else if constexpr (T::kFBits == 3) {
     int g = t >> 3;
     int s = t & 7;
-    if (s == 0) return wf[3 * g + 0] & 0x07070707u;
-    if (s == 1) return (wf[3 * g + 0] >> 3) & 0x07070707u;
-    if (s == 2) return wf[3 * g + 1] & 0x07070707u;
-    if (s == 3) return (wf[3 * g + 1] >> 3) & 0x07070707u;
-    if (s == 4) return wf[3 * g + 2] & 0x07070707u;
-    if (s == 5) return (wf[3 * g + 2] >> 3) & 0x07070707u;
-    if (s == 6) {
-      return ((wf[3 * g + 0] >> 6) & 0x03030303u) |
-             ((wf[3 * g + 1] >> 4) & 0x04040404u);
-    }
-    return ((wf[3 * g + 1] >> 7) & 0x01010101u) |
-           ((wf[3 * g + 2] >> 5) & 0x06060606u);
+    bool hi = (s >= 6);
+    int idx0 = hi ? (s & 1) : (s >> 1);
+    int idx1 = idx0 + static_cast<int>(hi);
+    int sh0 = hi ? s : ((s & 1) * 3);
+    int sh1 = 4 + (s & 1);
+    uint32_t m0 = hi ? ((s & 1) ? 0x01010101u : 0x03030303u) : 0x07070707u;
+    uint32_t a = wf[3 * g + idx0] >> sh0;
+    uint32_t b = wf[3 * g + idx1] >> sh1;
+    return ((a & m0) | (b & ~m0)) & 0x07070707u;
   } else {  // kFBits == 4
     return (wf[t >> 1] >> (4 * (t & 1))) & 0x0F0F0F0Fu;
   }
@@ -183,19 +199,281 @@ __device__ __forceinline__ uint32_t combine_and_lower(uint32_t cw, uint32_t fw) 
   return q;
 }
 
-// Compute the 4 packed int8x4 words (16 contiguous K elements) for row `r` (0..15) of a 16x16 tile.
-// When SignedI8=true: returns signed int8x4 ready for __dp4a / mma.sync.s8 (XOR 0x80 applied for fq5/fq5p5/fq6).
-// When SignedI8=false: returns raw unsigned uint8x4 code values q in [0, 240].
-template <int CodeId, bool SignedI8 = true>
-__device__ __forceinline__ void decode_tile_row(
-    const uint32_t* __restrict__ tile_w, int r, uint32_t out_q4[4]) {
+// ============================================================================
+// Direct-LDG register tile struct + coalesced loader + warp-converged register
+// decoder (V3: ZERO SMEM, ZERO cp.async, ZERO WARPSYNC, compile-time 0xFFFFFFFFu
+// mask -> 0 VOTEU/MATCH/REDUX/BRA.DIV, and coalesced LDG.64 + 4 SHFL for FQ5).
+// ============================================================================
+template <int CodeId>
+struct FitqRawTile {
+  uint32_t wc0;
+  uint32_t wc1;  // only live when kWc > 16 (fq2p5, fq4p5)
+  uint32_t wf0;  // only live when kFBits in {1, 2}
+  uint2 wf2;     // only live when kFBits in {3, 4}
+};
+
+template <int CodeId, bool Aligned8 = true>
+__device__ __forceinline__ FitqRawTile<CodeId> load_raw_tile_ldg(
+    const uint32_t* __restrict__ tile_g, int r) {
+  using T = FitqCodeTraits<CodeId>;
+  FitqRawTile<CodeId> raw{};
+  if constexpr (T::kWc >= 16) {
+    raw.wc0 = __ldg(tile_g + r);
+  } else {
+    raw.wc0 = (r < T::kWc) ? __ldg(tile_g + r) : 0u;
+  }
+  if constexpr (T::kWc > 16) {
+    raw.wc1 = (r < (T::kWc - 16)) ? __ldg(tile_g + 16 + r) : 0u;
+  }
+  if constexpr (T::kFBits == 1) {
+    raw.wf0 = __ldg(tile_g + T::kWc + (r >> 1));
+  } else if constexpr (T::kFBits == 2) {
+    raw.wf0 = __ldg(tile_g + T::kWc + r);
+  } else if constexpr (T::kFBits == 3) {
+    if (r < 12) {
+      if constexpr (Aligned8) {
+        raw.wf2 = __ldg(reinterpret_cast<const uint2*>(tile_g + T::kWc) + r);
+      } else {
+        const uint32_t* fp = tile_g + T::kWc + (r << 1);
+        raw.wf2 = make_uint2(__ldg(fp), __ldg(fp + 1));
+      }
+    } else {
+      raw.wf2 = make_uint2(0u, 0u);
+    }
+  } else if constexpr (T::kFBits == 4) {
+    if constexpr (Aligned8) {
+      raw.wf2 = __ldg(reinterpret_cast<const uint2*>(tile_g + T::kWc) + r);
+    } else {
+      const uint32_t* fp = tile_g + T::kWc + (r << 1);
+      raw.wf2 = make_uint2(__ldg(fp), __ldg(fp + 1));
+    }
+  }
+  return raw;
+}
+
+template <int CodeId, bool SignedI8 = true, unsigned kShflMask = 0xFFFFFFFFu>
+__device__ __forceinline__ void decode_raw_tile_shfl(
+    const FitqRawTile<CodeId>& raw, int r, uint32_t out_q4[4]) {
   using T = FitqCodeTraits<CodeId>;
 
   if constexpr (T::kV == 16) {
-    // 1 step produces all 16 values of row `r` (4 quads).
-    int t = r;
-    uint32_t st = extract_tile_state<CodeId>(tile_w, t);
-    uint32_t A = st * kFitqK0[t & 3];
+    int s0 = (r + 1) * T::kKSc - T::kL;
+    if (s0 < 0) s0 += T::kCoarseBits;
+    int j = s0 >> 5;
+    int off = s0 & 31;
+    int j1 = (j + 1 == T::kWc) ? 0 : (j + 1);
+    uint32_t hi = __shfl_sync(kShflMask, raw.wc0, j, 16);
+    uint32_t lo = __shfl_sync(kShflMask, raw.wc0, j1, 16);
+    uint32_t st = __funnelshift_l(lo, hi, off);
+    uint32_t A = st * fitq_k0_dyn(r);
+    if constexpr (T::kFamily == FAM_V16_LIN) {
+      out_q4[0] = A & 0x03030303u;
+      out_q4[1] = (A >> 2) & 0x03030303u;
+      out_q4[2] = (A >> 4) & 0x03030303u;
+      out_q4[3] = (A >> 6) & 0x03030303u;
+    } else {
+      uint32_t S = A - ((A >> 1) & 0x55555555u);
+      out_q4[0] = S & 0x03030303u;
+      out_q4[1] = (S >> 2) & 0x03030303u;
+      out_q4[2] = (S >> 4) & 0x03030303u;
+      out_q4[3] = (S >> 6) & 0x03030303u;
+    }
+  } else if constexpr (T::kV == 8) {
+    uint32_t st[2];
+    if constexpr (T::kKSc == 8 && T::kL == 32) {
+      int q = r >> 1;
+      int odd = r & 1;
+      uint32_t w_prev = __shfl_sync(kShflMask, raw.wc0, (q - 1) & 7, 16);
+      uint32_t w_me = __shfl_sync(kShflMask, raw.wc0, q, 16);
+      st[0] = __funnelshift_l(w_me, w_prev, odd ? 24 : 8);
+      st[1] = odd ? w_me : __funnelshift_l(w_me, w_prev, 16);
+    } else {
+      int s0_0 = (2 * r + 1) * T::kKSc - T::kL;
+      if (s0_0 < 0) s0_0 += T::kCoarseBits;
+      int j0 = s0_0 >> 5;
+      int off0 = s0_0 & 31;
+      int j1 = (j0 + 1 == T::kWc) ? 0 : (j0 + 1);
+      int j2 = (j1 + 1 == T::kWc) ? 0 : (j1 + 1);
+      uint32_t w0 = __shfl_sync(kShflMask, raw.wc0, j0, 16);
+      uint32_t w1 = __shfl_sync(kShflMask, raw.wc0, j1, 16);
+      uint32_t w2 = __shfl_sync(kShflMask, raw.wc0, j2, 16);
+      st[0] = __funnelshift_l(w1, w0, off0);
+      int bo1 = off0 + T::kKSc;
+      uint32_t hi1 = (bo1 < 32) ? w0 : w1;
+      uint32_t lo1 = (bo1 < 32) ? w1 : w2;
+      st[1] = __funnelshift_l(lo1, hi1, bo1 & 31);
+    }
+    int odd_r = r & 1;
+    uint32_t k0_0 = odd_r ? fitq_k0_val(2) : fitq_k0_val(0);
+    uint32_t k0_1 = odd_r ? fitq_k0_val(3) : fitq_k0_val(1);
+    if constexpr (T::kFamily == FAM_U4_V8) {
+      uint32_t A0 = st[0] * k0_0;
+      uint32_t A1 = st[1] * k0_1;
+      out_q4[0] = A0 & 0x0F0F0F0Fu;
+      out_q4[1] = (A0 >> 4) & 0x0F0F0F0Fu;
+      out_q4[2] = A1 & 0x0F0F0F0Fu;
+      out_q4[3] = (A1 >> 4) & 0x0F0F0F0Fu;
+    } else {
+      uint32_t k1_0 = odd_r ? fitq_k1_val(2) : fitq_k1_val(0);
+      uint32_t k1_1 = odd_r ? fitq_k1_val(3) : fitq_k1_val(1);
+      uint32_t A0 = st[0] * k0_0;
+      uint32_t B0 = st[0] * k1_0;
+      out_q4[0] = A0 - 15u * ((A0 >> 4) & 0x0F0F0F0Fu);
+      out_q4[1] = B0 - 15u * ((B0 >> 4) & 0x0F0F0F0Fu);
+      uint32_t A1 = st[1] * k0_1;
+      uint32_t B1 = st[1] * k1_1;
+      out_q4[2] = A1 - 15u * ((A1 >> 4) & 0x0F0F0F0Fu);
+      out_q4[3] = B1 - 15u * ((B1 >> 4) & 0x0F0F0F0Fu);
+    }
+  } else {
+    uint32_t st[4];
+    if constexpr (T::kKSc == 8 && T::kL == 32) {
+      uint32_t w_prev = __shfl_sync(kShflMask, raw.wc0, (r - 1) & 15, 16);
+      st[0] = __funnelshift_l(raw.wc0, w_prev, 8);
+      st[1] = __funnelshift_l(raw.wc0, w_prev, 16);
+      st[2] = __funnelshift_l(raw.wc0, w_prev, 24);
+      st[3] = raw.wc0;
+    } else if constexpr (T::kWc <= 16) {
+      int s0_0 = (4 * r + 1) * T::kKSc - T::kL;
+      if (s0_0 < 0) s0_0 += T::kCoarseBits;
+      int j0 = s0_0 >> 5;
+      int off0 = s0_0 & 31;
+      int j1 = (j0 + 1 == T::kWc) ? 0 : (j0 + 1);
+      int j2 = (j1 + 1 == T::kWc) ? 0 : (j1 + 1);
+      uint32_t w0 = __shfl_sync(kShflMask, raw.wc0, j0, 16);
+      uint32_t w1 = __shfl_sync(kShflMask, raw.wc0, j1, 16);
+      uint32_t w2 = __shfl_sync(kShflMask, raw.wc0, j2, 16);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        int bo = off0 + j * T::kKSc;
+        uint32_t hi = (bo < 32) ? w0 : w1;
+        uint32_t lo = (bo < 32) ? w1 : w2;
+        uint32_t win = __funnelshift_l(lo, hi, bo & 31);
+        if constexpr (T::kL < 32) {
+          win >>= (32 - T::kL);
+        }
+        st[j] = win;
+      }
+    } else {
+      int s0_0 = (4 * r + 1) * T::kKSc - T::kL;
+      if (s0_0 < 0) s0_0 += T::kCoarseBits;
+      int j0 = s0_0 >> 5;
+      int off0 = s0_0 & 31;
+      int j1 = (j0 + 1 == T::kWc) ? 0 : (j0 + 1);
+      int j2 = (j1 + 1 == T::kWc) ? 0 : (j1 + 1);
+      auto fetch20 = [&](int idx) -> uint32_t {
+        uint32_t lv = __shfl_sync(kShflMask, raw.wc0, idx & 15, 16);
+        uint32_t hv = __shfl_sync(kShflMask, raw.wc1, idx & 3, 16);
+        return (idx < 16) ? lv : hv;
+      };
+      uint32_t w0 = fetch20(j0);
+      uint32_t w1 = fetch20(j1);
+      uint32_t w2 = fetch20(j2);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        int bo = off0 + j * T::kKSc;
+        uint32_t hi = (bo < 32) ? w0 : w1;
+        uint32_t lo = (bo < 32) ? w1 : w2;
+        st[j] = __funnelshift_l(lo, hi, bo & 31);
+      }
+    }
+
+    uint32_t fw_val[4];
+    if constexpr (T::kFBits == 1) {
+      uint32_t wf_sh = (r & 1) ? (raw.wf0 >> 1) : (raw.wf0 << 3);
+      fw_val[0] =  wf_sh       & 0x08080808u;
+      fw_val[1] = (wf_sh >> 1) & 0x08080808u;
+      fw_val[2] = (wf_sh >> 2) & 0x08080808u;
+      fw_val[3] = (wf_sh >> 3) & 0x08080808u;
+    } else if constexpr (T::kFBits == 2) {
+      fw_val[0] = (raw.wf0 << 2) & 0x0C0C0C0Cu;
+      fw_val[1] =  raw.wf0       & 0x0C0C0C0Cu;
+      fw_val[2] = (raw.wf0 >> 2) & 0x0C0C0C0Cu;
+      fw_val[3] = (raw.wf0 >> 4) & 0x0C0C0C0Cu;
+    } else if constexpr (T::kFBits == 3) {
+      // FQ5: coalesced LDG.64 in lanes 0..11 + 4 SHFL.IDX (3x fewer LSU sectors!).
+      int g = r >> 1;
+      bool odd = (r & 1) != 0;
+      int sa = (3 * g) >> 1;
+      int sb = sa + 1;
+      uint32_t ax = __shfl_sync(kShflMask, raw.wf2.x, sa, 16);
+      uint32_t ay = __shfl_sync(kShflMask, raw.wf2.y, sa, 16);
+      uint32_t bx = __shfl_sync(kShflMask, raw.wf2.x, sb, 16);
+      uint32_t by = __shfl_sync(kShflMask, raw.wf2.y, sb, 16);
+      bool go = (g & 1) != 0;
+      uint32_t w0 = go ? ay : ax;
+      uint32_t w1 = go ? bx : ay;
+      uint32_t w2 = go ? by : bx;
+      uint32_t w_01 = odd ? w2 : w0;
+      fw_val[0] =  w_01       & 0x07070707u;
+      fw_val[1] = (w_01 >> 3) & 0x07070707u;
+      fw_val[2] = odd ? (((w0 >> 6) & 0x03030303u) | ((w1 >> 4) & 0x04040404u))
+                      : (w1 & 0x07070707u);
+      fw_val[3] = odd ? (((w1 >> 7) & 0x01010101u) | ((w2 >> 5) & 0x06060606u))
+                      : ((w1 >> 3) & 0x07070707u);
+    } else if constexpr (T::kFBits == 4) {
+      fw_val[0] = (raw.wf2.x << 2) & 0x3C3C3C3Cu;
+      fw_val[1] = (raw.wf2.x >> 2) & 0x3C3C3C3Cu;
+      fw_val[2] = (raw.wf2.y << 2) & 0x3C3C3C3Cu;
+      fw_val[3] = (raw.wf2.y >> 2) & 0x3C3C3C3Cu;
+    }
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      uint32_t s = st[j];
+      uint32_t A = s * fitq_k0_val(j);
+      uint32_t cw;
+      if constexpr (T::kFamily == FAM_Q2) {
+        cw = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
+      } else if constexpr (T::kFamily == FAM_Q3) {
+        uint32_t B = s * fitq_k1_val(j);
+        cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B & 0x0F0F0F0Fu);
+      } else {
+        uint32_t B = s * fitq_k1_val(j);
+        cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) +
+             (B - 15u * ((B >> 4) & 0x0F0F0F0Fu));
+      }
+      uint32_t q;
+      if constexpr (T::kFBits == 0) {
+        q = cw;
+      } else if constexpr (T::kFBits == 1 || T::kFBits == 2) {
+        q = cw + fw_val[j];
+      } else if constexpr (T::kFBits == 3) {
+        q = (cw << 2) + (fw_val[j] * 7u);
+      } else {
+        q = (cw * 3u) + fw_val[j];
+      }
+      if constexpr (SignedI8 && T::kNeedsXor80) {
+        q ^= 0x80808080u;
+      }
+      out_q4[j] = q;
+    }
+  }
+}
+
+// Half-warp-cooperative fast decoder (ALL 16 lanes r=0..15 in `half_mask` MUST call together!).
+// Uses 1-2 LDS.32 + __shfl_sync for coarse states and row-hoisted pre-scaled fine extraction.
+// `tile_w` must be 8-byte aligned in shared memory (guaranteed by alignas(16) and even kW).
+template <int CodeId, bool SignedI8 = true>
+__device__ __forceinline__ void decode_tile_row_shfl(
+    const uint32_t* __restrict__ tile_w,
+    int r,
+    unsigned half_mask,
+    uint32_t out_q4[4]) {
+  using T = FitqCodeTraits<CodeId>;
+
+  if constexpr (T::kV == 16) {
+    // 1 step produces all 16 values of row `r` (kWc = 4 for fq0p5, 6 for fq0p75).
+    uint32_t w_cur = (r < T::kWc) ? tile_w[r] : 0u;
+    int s0 = (r + 1) * T::kKSc - T::kL;
+    if (s0 < 0) s0 += T::kCoarseBits;
+    int j = s0 >> 5;
+    int off = s0 & 31;
+    int j1 = (j + 1 == T::kWc) ? 0 : (j + 1);
+    uint32_t hi = __shfl_sync(half_mask, w_cur, j, 16);
+    uint32_t lo = __shfl_sync(half_mask, w_cur, j1, 16);
+    uint32_t st = __funnelshift_l(lo, hi, off);
+    uint32_t A = st * fitq_k0_dyn(r);
     if constexpr (T::kFamily == FAM_V16_LIN) {
       out_q4[0] = A & 0x03030303u;
       out_q4[1] = (A >> 2) & 0x03030303u;
@@ -210,36 +488,247 @@ __device__ __forceinline__ void decode_tile_row(
     }
   } else if constexpr (T::kV == 8) {
     // 2 steps per row (`2*r`, `2*r + 1`), each producing 2 quads (8 values).
+    uint32_t w_cur = (r < T::kWc) ? tile_w[r] : 0u;
+    uint32_t st[2];
+    if constexpr (T::kKSc == 8 && T::kL == 32) {
+      // FQ1 (kWc = 8): 1 LDS.32 + 2 SHFL
+      int q = r >> 1;
+      int odd = r & 1;
+      uint32_t w_prev = __shfl_sync(half_mask, w_cur, (q - 1) & 7, 16);
+      uint32_t w_me = __shfl_sync(half_mask, w_cur, q, 16);
+      st[0] = __funnelshift_l(w_me, w_prev, odd ? 24 : 8);
+      st[1] = odd ? w_me : __funnelshift_l(w_me, w_prev, 16);
+    } else {
+      // FQ1P25 (kWc=10, kKSc=10), FQ1P5 (kWc=12, kKSc=12): 1 LDS.32 + 3 SHFL
+      int s0_0 = (2 * r + 1) * T::kKSc - T::kL;
+      if (s0_0 < 0) s0_0 += T::kCoarseBits;
+      int j0 = s0_0 >> 5;
+      int off0 = s0_0 & 31;
+      int j1 = (j0 + 1 == T::kWc) ? 0 : (j0 + 1);
+      int j2 = (j1 + 1 == T::kWc) ? 0 : (j1 + 1);
+      uint32_t w0 = __shfl_sync(half_mask, w_cur, j0, 16);
+      uint32_t w1 = __shfl_sync(half_mask, w_cur, j1, 16);
+      uint32_t w2 = __shfl_sync(half_mask, w_cur, j2, 16);
+      st[0] = __funnelshift_l(w1, w0, off0);
+      int bo1 = off0 + T::kKSc;
+      uint32_t hi1 = (bo1 < 32) ? w0 : w1;
+      uint32_t lo1 = (bo1 < 32) ? w1 : w2;
+      st[1] = __funnelshift_l(lo1, hi1, bo1 & 31);
+    }
+
+    int odd_r = r & 1;
+    uint32_t k0_0 = odd_r ? fitq_k0_val(2) : fitq_k0_val(0);
+    uint32_t k0_1 = odd_r ? fitq_k0_val(3) : fitq_k0_val(1);
+    if constexpr (T::kFamily == FAM_U4_V8) {
+      uint32_t A0 = st[0] * k0_0;
+      uint32_t A1 = st[1] * k0_1;
+      out_q4[0] = A0 & 0x0F0F0F0Fu;
+      out_q4[1] = (A0 >> 4) & 0x0F0F0F0Fu;
+      out_q4[2] = A1 & 0x0F0F0F0Fu;
+      out_q4[3] = (A1 >> 4) & 0x0F0F0F0Fu;
+    } else {  // FAM_Q2
+      uint32_t k1_0 = odd_r ? fitq_k1_val(2) : fitq_k1_val(0);
+      uint32_t k1_1 = odd_r ? fitq_k1_val(3) : fitq_k1_val(1);
+      uint32_t A0 = st[0] * k0_0;
+      uint32_t B0 = st[0] * k1_0;
+      out_q4[0] = A0 - 15u * ((A0 >> 4) & 0x0F0F0F0Fu);
+      out_q4[1] = B0 - 15u * ((B0 >> 4) & 0x0F0F0F0Fu);
+      uint32_t A1 = st[1] * k0_1;
+      uint32_t B1 = st[1] * k1_1;
+      out_q4[2] = A1 - 15u * ((A1 >> 4) & 0x0F0F0F0Fu);
+      out_q4[3] = B1 - 15u * ((B1 >> 4) & 0x0F0F0F0Fu);
+    }
+  } else {
+    // V == 4: 4 steps per row (`4*r + 0..3`), phase ph == j == 0..3.
+    uint32_t st[4];
+    if constexpr (T::kKSc == 8 && T::kL == 32) {
+      // FQ2, FQ3, FQ4, FQ5, FQ6 (kWc = 16): 1 LDS.32 + 1 SHFL + 3 immediate SHF.L!
+      uint32_t w_cur = tile_w[r];
+      uint32_t w_prev = __shfl_sync(half_mask, w_cur, (r - 1) & 15, 16);
+      st[0] = __funnelshift_l(w_cur, w_prev, 8);
+      st[1] = __funnelshift_l(w_cur, w_prev, 16);
+      st[2] = __funnelshift_l(w_cur, w_prev, 24);
+      st[3] = w_cur;
+    } else if constexpr (T::kWc <= 16) {
+      // FQ1P75 (kWc=14, kKSc=7, kL=32), FQ3P5 & FQ5P5 (kWc=12, kKSc=6, kL=24): 1 LDS.32 + 3 SHFL.
+      uint32_t w_cur = (r < T::kWc) ? tile_w[r] : 0u;
+      int s0_0 = (4 * r + 1) * T::kKSc - T::kL;
+      if (s0_0 < 0) s0_0 += T::kCoarseBits;
+      int j0 = s0_0 >> 5;
+      int off0 = s0_0 & 31;
+      int j1 = (j0 + 1 == T::kWc) ? 0 : (j0 + 1);
+      int j2 = (j1 + 1 == T::kWc) ? 0 : (j1 + 1);
+      uint32_t w0 = __shfl_sync(half_mask, w_cur, j0, 16);
+      uint32_t w1 = __shfl_sync(half_mask, w_cur, j1, 16);
+      uint32_t w2 = __shfl_sync(half_mask, w_cur, j2, 16);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        int bo = off0 + j * T::kKSc;
+        uint32_t hi = (bo < 32) ? w0 : w1;
+        uint32_t lo = (bo < 32) ? w1 : w2;
+        uint32_t win = __funnelshift_l(lo, hi, bo & 31);
+        if constexpr (T::kL < 32) {
+          win >>= (32 - T::kL);
+        }
+        st[j] = win;
+      }
+    } else {
+      // FQ2P5 & FQ4P5 (kWc = 20, kKSc = 10, kL = 32): 2 LDS.32 + unconditional SHFL pairs (ITS-safe!).
+      uint32_t w_lo = tile_w[r];
+      uint32_t w_hi = (r < (T::kWc - 16)) ? tile_w[16 + r] : 0u;
+      int s0_0 = (4 * r + 1) * T::kKSc - T::kL;
+      if (s0_0 < 0) s0_0 += T::kCoarseBits;
+      int j0 = s0_0 >> 5;
+      int off0 = s0_0 & 31;
+      int j1 = (j0 + 1 == T::kWc) ? 0 : (j0 + 1);
+      int j2 = (j1 + 1 == T::kWc) ? 0 : (j1 + 1);
+      auto fetch20 = [&](int idx) -> uint32_t {
+        uint32_t lv = __shfl_sync(half_mask, w_lo, idx & 15, 16);
+        uint32_t hv = __shfl_sync(half_mask, w_hi, idx & 3, 16);
+        return (idx < 16) ? lv : hv;
+      };
+      uint32_t w0 = fetch20(j0);
+      uint32_t w1 = fetch20(j1);
+      uint32_t w2 = fetch20(j2);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        int bo = off0 + j * T::kKSc;
+        uint32_t hi = (bo < 32) ? w0 : w1;
+        uint32_t lo = (bo < 32) ? w1 : w2;
+        st[j] = __funnelshift_l(lo, hi, bo & 31);
+      }
+    }
+
+    // Row-hoisted pre-scaled fine extraction (eliminates redundant LDS and shifts).
+    const uint32_t* wf = tile_w + T::kWc;
+    uint32_t fw_val[4];
+    if constexpr (T::kFBits == 1) {
+      // FQ3 (kDelta = 8): 1 LDS.32, pre-shifted into bit 3 of each byte (0x08080808u).
+      uint32_t w = wf[r >> 1];
+      uint32_t wf_sh = (r & 1) ? (w >> 1) : (w << 3);
+      fw_val[0] =  wf_sh       & 0x08080808u;
+      fw_val[1] = (wf_sh >> 1) & 0x08080808u;
+      fw_val[2] = (wf_sh >> 2) & 0x08080808u;
+      fw_val[3] = (wf_sh >> 3) & 0x08080808u;
+    } else if constexpr (T::kFBits == 2) {
+      // FQ3P5, FQ4, FQ4P5 (kDelta = 4): 1 LDS.32, pre-shifted into bits [3:2] (0x0C0C0C0Cu).
+      uint32_t w = wf[r];
+      fw_val[0] = (w << 2) & 0x0C0C0C0Cu;
+      fw_val[1] =  w       & 0x0C0C0C0Cu;
+      fw_val[2] = (w >> 2) & 0x0C0C0C0Cu;
+      fw_val[3] = (w >> 4) & 0x0C0C0C0Cu;
+    } else if constexpr (T::kFBits == 3) {
+      // FQ5 (kSc = 4, kDelta = 7): 3 conflict-free LDS.32, branchless even/odd row select.
+      int g = r >> 1;
+      bool odd = (r & 1) != 0;
+      uint32_t w0 = wf[3 * g + 0];
+      uint32_t w1 = wf[3 * g + 1];
+      uint32_t w2 = wf[3 * g + 2];
+      uint32_t w_01 = odd ? w2 : w0;
+      fw_val[0] =  w_01       & 0x07070707u;
+      fw_val[1] = (w_01 >> 3) & 0x07070707u;
+      fw_val[2] = odd ? (((w0 >> 6) & 0x03030303u) | ((w1 >> 4) & 0x04040404u))
+                      : (w1 & 0x07070707u);
+      fw_val[3] = odd ? (((w1 >> 7) & 0x01010101u) | ((w2 >> 5) & 0x06060606u))
+                      : ((w1 >> 3) & 0x07070707u);
+    } else if constexpr (T::kFBits == 4) {
+      // FQ5P5, FQ6 (kSc = 3, kDelta = 4): 1 LDS.64, pre-shifted into bits [5:2] (0x3C3C3C3Cu).
+      uint2 w01 = reinterpret_cast<const uint2*>(wf)[r];
+      fw_val[0] = (w01.x << 2) & 0x3C3C3C3Cu;
+      fw_val[1] = (w01.x >> 2) & 0x3C3C3C3Cu;
+      fw_val[2] = (w01.y << 2) & 0x3C3C3C3Cu;
+      fw_val[3] = (w01.y >> 2) & 0x3C3C3C3Cu;
+    }
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      uint32_t s = st[j];
+      uint32_t A = s * fitq_k0_val(j);
+      uint32_t cw;
+      if constexpr (T::kFamily == FAM_Q2) {
+        cw = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
+      } else if constexpr (T::kFamily == FAM_Q3) {
+        uint32_t B = s * fitq_k1_val(j);
+        cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B & 0x0F0F0F0Fu);
+      } else {  // FAM_Q4
+        uint32_t B = s * fitq_k1_val(j);
+        cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) +
+             (B - 15u * ((B >> 4) & 0x0F0F0F0Fu));
+      }
+
+      uint32_t q;
+      if constexpr (T::kFBits == 0) {
+        q = cw;
+      } else if constexpr (T::kFBits == 1 || T::kFBits == 2) {
+        // fw_val[j] is already pre-scaled by kDelta (8 or 4).
+        q = cw + fw_val[j];
+      } else if constexpr (T::kFBits == 3) {
+        // FQ5: kSc = 4, kDelta = 7.
+        q = (cw << 2) + (fw_val[j] * 7u);
+      } else {
+        // FQ5P5, FQ6: kSc = 3, kDelta = 4 (fw_val[j] already shifted left by 2).
+        q = (cw * 3u) + fw_val[j];
+      }
+      if constexpr (SignedI8 && T::kNeedsXor80) {
+        q ^= 0x80808080u;
+      }
+      out_q4[j] = q;
+    }
+  }
+}
+
+// Single-lane standalone decoder (kept for callers without full 16-lane half-warp participation).
+template <int CodeId, bool SignedI8 = true>
+__device__ __forceinline__ void decode_tile_row(
+    const uint32_t* __restrict__ tile_w, int r, uint32_t out_q4[4]) {
+  using T = FitqCodeTraits<CodeId>;
+
+  if constexpr (T::kV == 16) {
+    int t = r;
+    uint32_t st = extract_tile_state<CodeId>(tile_w, t);
+    uint32_t A = st * fitq_k0_dyn(t);
+    if constexpr (T::kFamily == FAM_V16_LIN) {
+      out_q4[0] = A & 0x03030303u;
+      out_q4[1] = (A >> 2) & 0x03030303u;
+      out_q4[2] = (A >> 4) & 0x03030303u;
+      out_q4[3] = (A >> 6) & 0x03030303u;
+    } else {
+      uint32_t S = A - ((A >> 1) & 0x55555555u);
+      out_q4[0] = S & 0x03030303u;
+      out_q4[1] = (S >> 2) & 0x03030303u;
+      out_q4[2] = (S >> 4) & 0x03030303u;
+      out_q4[3] = (S >> 6) & 0x03030303u;
+    }
+  } else if constexpr (T::kV == 8) {
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       int t = (r << 1) | h;
       uint32_t st = extract_tile_state<CodeId>(tile_w, t);
-      uint32_t A = st * kFitqK0[t & 3];
+      uint32_t A = st * fitq_k0_dyn(t);
       if constexpr (T::kFamily == FAM_U4_V8) {
         out_q4[2 * h + 0] = A & 0x0F0F0F0Fu;
         out_q4[2 * h + 1] = (A >> 4) & 0x0F0F0F0Fu;
-      } else {  // FAM_Q2
-        uint32_t B = st * kFitqK1[t & 3];
+      } else {
+        uint32_t B = st * fitq_k1_dyn(t);
         out_q4[2 * h + 0] = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
         out_q4[2 * h + 1] = B - 15u * ((B >> 4) & 0x0F0F0F0Fu);
       }
     }
   } else {
-    // V == 4: 4 steps per row (`4*r + 0..3`), phase ph == j == 0..3.
     const uint32_t* wf = tile_w + T::kWc;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       int t = (r << 2) | j;
       uint32_t st = extract_tile_state<CodeId>(tile_w, t);
-      uint32_t A = st * kFitqK0[j];
+      uint32_t A = st * fitq_k0_val(j);
       uint32_t cw;
       if constexpr (T::kFamily == FAM_Q2) {
         cw = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
       } else if constexpr (T::kFamily == FAM_Q3) {
-        uint32_t B = st * kFitqK1[j];
+        uint32_t B = st * fitq_k1_val(j);
         cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B & 0x0F0F0F0Fu);
-      } else {  // FAM_Q4
-        uint32_t B = st * kFitqK1[j];
+      } else {
+        uint32_t B = st * fitq_k1_val(j);
         cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) +
              (B - 15u * ((B >> 4) & 0x0F0F0F0Fu));
       }
@@ -266,7 +755,7 @@ __device__ __forceinline__ uint32_t extract_ring_state_general(
 }
 
 // Decode one step `t` of an arbitrary-length ring (`ring_vals <= 256`, `n_steps = ring_vals / V`)
-// into `out_q[0..V-1]` as raw uint8 values (used for packedrow tail rings).
+// into `out_q[0..V-1]` as raw uint8 values (used for packedrow full & tail rings).
 template <int CodeId>
 __device__ __forceinline__ void decode_ring_step_general(
     const uint32_t* __restrict__ w,
@@ -278,9 +767,49 @@ __device__ __forceinline__ void decode_ring_step_general(
   uint32_t st = (n_steps * T::kKSc == 32 * wc && n_steps == T::kSteps)
                     ? extract_tile_state<CodeId>(w, t)
                     : extract_ring_state_general(w, n_steps, T::kKSc, T::kL, t);
-  uint32_t A = st * kFitqK0[t & 3];
-  uint32_t B = st * kFitqK1[t & 3];
+  uint32_t A = st * fitq_k0_dyn(t);
+  uint32_t B = st * fitq_k1_dyn(t);
   uint32_t fw = (T::kFBits > 0) ? extract_tile_fine<CodeId>(w + wc, t) : 0u;
+
+  constexpr int nq = T::kV / 4;
+#pragma unroll
+  for (int qi = 0; qi < nq; ++qi) {
+    uint32_t cw = 0u;
+    if constexpr (T::kFamily == FAM_V16_LIN) {
+      cw = (A >> (2 * qi)) & 0x03030303u;
+    } else if constexpr (T::kFamily == FAM_V16_TERN) {
+      uint32_t S = A - ((A >> 1) & 0x55555555u);
+      cw = (S >> (2 * qi)) & 0x03030303u;
+    } else if constexpr (T::kFamily == FAM_U4_V8) {
+      cw = (qi == 0) ? (A & 0x0F0F0F0Fu) : ((A >> 4) & 0x0F0F0F0Fu);
+    } else if constexpr (T::kFamily == FAM_Q2) {
+      uint32_t X = (qi == 0) ? A : B;
+      cw = X - 15u * ((X >> 4) & 0x0F0F0F0Fu);
+    } else if constexpr (T::kFamily == FAM_Q3) {
+      cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B & 0x0F0F0F0Fu);
+    } else {
+      cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) +
+           (B - 15u * ((B >> 4) & 0x0F0F0F0Fu));
+    }
+    uint32_t qw = combine_and_lower<CodeId, false>(cw, (qi == 0) ? fw : 0u);
+    out_q[4 * qi + 0] = static_cast<uint8_t>((qw >> 0) & 0xFFu);
+    out_q[4 * qi + 1] = static_cast<uint8_t>((qw >> 8) & 0xFFu);
+    out_q[4 * qi + 2] = static_cast<uint8_t>((qw >> 16) & 0xFFu);
+    out_q[4 * qi + 3] = static_cast<uint8_t>((qw >> 24) & 0xFFu);
+  }
+}
+
+// Fast compile-time full-256-piece ring step decoder (zero runtime wc/tail branching).
+template <int CodeId>
+__device__ __forceinline__ void decode_full_ring_step(
+    const uint32_t* __restrict__ w,
+    int t,
+    uint8_t* __restrict__ out_q) {
+  using T = FitqCodeTraits<CodeId>;
+  uint32_t st = extract_tile_state<CodeId>(w, t);
+  uint32_t A = st * fitq_k0_dyn(t);
+  uint32_t B = st * fitq_k1_dyn(t);
+  uint32_t fw = (T::kFBits > 0) ? extract_tile_fine<CodeId>(w + T::kWc, t) : 0u;
 
   constexpr int nq = T::kV / 4;
 #pragma unroll

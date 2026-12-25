@@ -1038,7 +1038,9 @@ class FitqMoEMethod(FusedMoEMethodBase):
         has_ep = layer.expert_map is not None
 
         # Align routed token slots by expert without host synchronization (CUDA Graph safe).
-        block_size = 16 if M <= 8 else 64
+        # Roofline knee: switch from fast Split-K dp4a GEMV (block_size=16) to INT8 MMA (block_size=64)
+        # once average routed tokens per expert exceeds 4 (eliminates >95% zero-padding on high-E MoEs).
+        block_size = 16 if (M * top_k <= 4 * layer.global_num_experts) else 64
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
             topk_ids,
             block_size,

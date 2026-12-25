@@ -556,3 +556,184 @@ def test_moe_block64_k_mod_32_eq_16_no_crash():
                 streams[e], s_row[e], spec.code_id, unit, 16, torch.float32, regime="gemv",
             )[0]
     torch.testing.assert_close(out, ref, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("code", ["fq0p75", "fq1p25", "fq1p75"])
+def test_p1_odd_nt_w_mod4_eq2_dense_a16_and_moe_m2(code: str):
+    """Test odd num_nt (N=304) with W%4==2 codes across GEMV, MMA, A16, and M2 flat offsets."""
+    device = torch.device("cuda")
+    N, K = 304, 512  # num_nt = 19 (odd!) -> kt_stride % 4 == 2
+    streams, s_row, unit, spec = _make_random_packed(N, K, code, device, seed=1100 + CODE_SPECS[code].code_id)
+    g = torch.Generator(device="cpu").manual_seed(1200 + spec.code_id)
+
+    for M in (1, 3, 9, 17, 33, 65):
+        x = torch.randn((M, K), generator=g, dtype=torch.bfloat16).to(device)
+        sign_in = torch.randint(-(1 << 31), (1 << 31) - 1, (K // 32,), generator=g, dtype=torch.int32).to(device)
+        a_i8, scale, s_tok, _ = ops.rot_a8_quant(x, sign_in, rot_in=128, a8_block_size=128)
+        y_gemv = ops.packed_matmul(a_i8, scale, s_tok, streams, s_row, spec.code_id, unit, 128, torch.float32, regime="gemv")
+        y_mma = ops.packed_matmul(a_i8, scale, s_tok, streams, s_row, spec.code_id, unit, 128, torch.float32, regime="mma")
+        w_rot = ops.dequant_packed_weight(streams, s_row, spec.code_id, unit)
+        a_deq = (a_i8.to(torch.float32).view(M, K // 128, 128) * scale.unsqueeze(-1)).view(M, K)
+        y_ref = torch.matmul(a_deq, w_rot.t())
+        torch.testing.assert_close(y_gemv, y_ref, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(y_mma, y_ref, rtol=1e-4, atol=1e-4)
+
+    # Outlier-safe packed_a16_matmul for M=1, 3, 19
+    w_rot = ops.dequant_packed_weight(streams, s_row, spec.code_id, unit)
+    for M in (1, 3, 19):
+        x_out = (0.01 * torch.randn((M, K), generator=g, dtype=torch.float32)).to(device)
+        x_out[:, 0] = 1000.0
+        y_a16 = ops.packed_a16_matmul(x_out, streams, s_row, spec.code_id, unit, torch.float32)
+        y_a16_ref = torch.matmul(x_out, w_rot.t())
+        torch.testing.assert_close(y_a16, y_a16_ref, rtol=1e-4, atol=1e-3)
+
+    # M2 MoE with K=528 (33 k-tiles) so expert 0 (W%4==2) shifts expert 1's offset % 4 == 2!
+    K_odd = 528
+    E, M_m, top_k = 4, 6, 2
+    kinds = [code, "fq4", code, "fq6"]
+    s_row_e = (0.04 + 0.08 * torch.rand((E, N), generator=g, dtype=torch.float32)).to(device)
+    x_m = torch.randn((M_m, K_odd), generator=g, dtype=torch.bfloat16).to(device)
+    sign_m = torch.randint(-(1 << 31), (1 << 31) - 1, ((K_odd + 31) // 32,), generator=g, dtype=torch.int32).to(device)
+    a_m, sc_m, st_m, _ = ops.rot_a8_quant(x_m, sign_m, rot_in=16, a8_block_size=16)
+    topk_ids = torch.randint(0, E, (M_m, top_k), generator=g, dtype=torch.int32)
+    s_tok_ids, exp_ids, ntp = _build_aligned_moe_blocks(topk_ids, E, 16, device)
+
+    parts, offsets, cids = [], [], []
+    per_exp = {}
+    off = 0
+    for e, kname in enumerate(kinds):
+        sp = CODE_SPECS[kname]
+        st = torch.randint(-(1 << 31), (1 << 31) - 1, (K_odd // 16, N // 16, sp.W), generator=g, dtype=torch.int32).to(device)
+        per_exp[e] = st
+        parts.append(st.reshape(-1))
+        offsets.append(off)
+        off += st.numel()
+        cids.append(sp.code_id)
+    assert (offsets[1] % 4) == 2, "Test invariant: expert 1 must be 8B-aligned (not 16B)"
+
+    streams_flat = torch.cat(parts, dim=0)
+    t_off = torch.tensor(offsets, device=device, dtype=torch.int64)
+    t_cid = torch.tensor(cids, device=device, dtype=torch.int32)
+    out_m = torch.empty((M_m * top_k, N), device=device, dtype=torch.float32)
+    for kname in set(kinds):
+        sp = CODE_SPECS[kname]
+        u = float(torch.tensor([sp.default_unit_hex], dtype=torch.int32).view(torch.float32).item())
+        ops.moe_packed_gemm_mixed_into(
+            out_m, a_m, sc_m, st_m, streams_flat, t_off, t_cid, s_row_e,
+            s_tok_ids, exp_ids, ntp, None, M_m, top_k, top_k, 16, sp.code_id, u, 16,
+        )
+    ref_m = torch.empty_like(out_m)
+    for m in range(M_m):
+        for k_i in range(top_k):
+            e = int(topk_ids[m, k_i].item())
+            sp = CODE_SPECS[kinds[e]]
+            u = float(torch.tensor([sp.default_unit_hex], dtype=torch.int32).view(torch.float32).item())
+            ref_m[m * top_k + k_i] = ops.packed_matmul(
+                a_m[m : m + 1], sc_m[m : m + 1], st_m[m : m + 1],
+                per_exp[e], s_row_e[e], sp.code_id, u, 16, torch.float32, regime="gemv",
+            )[0]
+    torch.testing.assert_close(out_m, ref_m, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_p1_splitk_num_kb_eq_1_and_skinny_n_determinism():
+    """Verify deterministic Split-K when num_kb==1 (a8_block=0) and on skinny N=576, K=7168."""
+    device = torch.device("cuda")
+    g = torch.Generator(device="cpu").manual_seed(1400)
+
+    # 1. a8_block_size = 0 (num_kb = 1 -> kt-level Split-K in GEMV, MMA, and MoE Path B)
+    N, K = 576, 2048
+    streams, s_row, unit, spec = _make_random_packed(N, K, "fq5", device, seed=1401)
+    w_rot = ops.dequant_packed_weight(streams, s_row, spec.code_id, unit)
+    sign_in = torch.randint(-(1 << 31), (1 << 31) - 1, (K // 32,), generator=g, dtype=torch.int32).to(device)
+    for M in (1, 4, 16, 65):
+        x = torch.randn((M, K), generator=g, dtype=torch.bfloat16).to(device)
+        a_i8, scale, s_tok, _ = ops.rot_a8_quant(x, sign_in, rot_in=128, a8_block_size=0)
+        assert scale.shape == (M, 1)
+        y_auto = ops.packed_matmul(a_i8, scale, s_tok, streams, s_row, spec.code_id, unit, 0, torch.float32, regime="auto")
+        y_auto2 = ops.packed_matmul(a_i8, scale, s_tok, streams, s_row, spec.code_id, unit, 0, torch.float32, regime="auto")
+        assert torch.equal(y_auto, y_auto2), "Split-K must be bit-deterministic across runs"
+        a_deq = a_i8.to(torch.float32) * scale
+        y_ref = torch.matmul(a_deq, w_rot.t())
+        torch.testing.assert_close(y_auto, y_ref, rtol=1e-4, atol=1e-3)
+
+    # MoE Path B (num_kb == 1)
+    E, M_e, top_k = 4, 3, 2
+    st_e = streams.unsqueeze(0).expand(E, -1, -1, -1).contiguous()
+    sr_e = s_row.unsqueeze(0).expand(E, -1).contiguous()
+    x_e = torch.randn((M_e, K), generator=g, dtype=torch.bfloat16).to(device)
+    a_e, sc_e, tok_e, _ = ops.rot_a8_quant(x_e, sign_in, rot_in=128, a8_block_size=0)
+    topk_ids = torch.randint(0, E, (M_e, top_k), generator=g, dtype=torch.int32)
+    s_tok_ids, exp_ids, ntp = _build_aligned_moe_blocks(topk_ids, E, 16, device)
+    out_e = ops.moe_packed_gemm(
+        a_e, sc_e, tok_e, st_e, sr_e, s_tok_ids, exp_ids, ntp, None,
+        M_e, top_k, top_k, 16, spec.code_id, unit, 0, torch.float32,
+    )
+    a_e_deq = a_e.to(torch.float32) * sc_e
+    y_e_ref = torch.matmul(a_e_deq, w_rot.t())
+    for m in range(M_e):
+        for k_i in range(top_k):
+            torch.testing.assert_close(out_e[m * top_k + k_i], y_e_ref[m], rtol=1e-4, atol=1e-3)
+
+    # 2. Skinny MLA N=576, K=7168 across M=1, 16, 32, 64, 129
+    N2, K2 = 576, 7168
+    st2, sr2, u2, sp2 = _make_random_packed(N2, K2, "fq3", device, seed=1402)
+    w_rot2 = ops.dequant_packed_weight(st2, sr2, sp2.code_id, u2)
+    sign2 = torch.randint(-(1 << 31), (1 << 31) - 1, (K2 // 32,), generator=g, dtype=torch.int32).to(device)
+    for M in (1, 16, 32, 64, 129):
+        x2 = torch.randn((M, K2), generator=g, dtype=torch.bfloat16).to(device)
+        a2, sc2, tok2, _ = ops.rot_a8_quant(x2, sign2, rot_in=128, a8_block_size=128)
+        y2 = ops.packed_matmul(a2, sc2, tok2, st2, sr2, sp2.code_id, u2, 128, torch.float32, regime="auto")
+        a2_deq = (a2.to(torch.float32).view(M, K2 // 128, 128) * sc2.unsqueeze(-1)).view(M, K2)
+        y2_ref = torch.matmul(a2_deq, w_rot2.t())
+        torch.testing.assert_close(y2, y2_ref, rtol=1e-4, atol=1e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("N,K,a8_blk", [(256, 512, 128), (173, 512, 128), (173, 96, 32)])
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_p1_plain8_mma_and_a16_all_m_and_odd_n(N: int, K: int, a8_blk: int, out_dtype: torch.dtype):
+    """Verify plain8 A8 MMA (M>=5, K%64==0), GEMV fallback, and A16 chunked GEMM including odd N."""
+    device = torch.device("cuda")
+    g = torch.Generator(device="cpu").manual_seed(1500 + N + K)
+    q_u8 = torch.randint(0, 256, (N, K), generator=g, dtype=torch.uint8).to(device)
+    s_row = (0.02 + 0.08 * torch.rand((N,), generator=g, dtype=torch.float32)).to(device)
+    w_f32 = (q_u8.to(torch.float32) - 128.0) * s_row[:, None]
+    sign_in = torch.randint(-(1 << 31), (1 << 31) - 1, ((K + 31) // 32,), generator=g, dtype=torch.int32).to(device)
+    rot_in = 128 if (K % 128) == 0 else 32
+    tol = 1e-4 if out_dtype == torch.float32 else 3e-2
+
+    for M in (1, 4, 5, 8, 17, 65, 130):
+        x = torch.randn((M, K), generator=g, dtype=out_dtype).to(device)
+        a_i8, scale, _, _ = ops.rot_a8_quant(x, sign_in, rot_in=rot_in, a8_block_size=a8_blk)
+        y_a8 = ops.plain8_a8_matmul(a_i8, scale, q_u8, s_row, a8_blk, out_dtype)
+        a_deq = (a_i8.to(torch.float32).view(M, K // a8_blk, a8_blk) * scale.unsqueeze(-1)).view(M, K)
+        y_a8_ref = torch.matmul(a_deq, w_f32.t()).to(out_dtype)
+        torch.testing.assert_close(y_a8, y_a8_ref, rtol=tol, atol=tol)
+
+        y_a16 = ops.plain8_a16_matmul(x, q_u8, s_row, out_dtype)
+        if M <= 8 or out_dtype == torch.float32:
+            y_a16_ref = torch.matmul(x.to(torch.float32), w_f32.t()).to(out_dtype)
+        else:
+            y_a16_ref = torch.matmul(x, w_f32.to(out_dtype).t())
+        torch.testing.assert_close(y_a16, y_a16_ref, rtol=tol, atol=tol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("K,M", [(7168, 1), (7168, 32), (7168, 128), (16384, 1), (16384, 4)])
+def test_p1_hadamard_fused_and_wide_k_neumaier_stok(K: int, M: int):
+    """Verify both fused S_tok (K<=8192) and multi-warp + compute_s_tok (K=16384) match FP64 S_tok."""
+    device = torch.device("cuda")
+    g = torch.Generator(device="cpu").manual_seed(1600 + K + M)
+    x = torch.randn((M, K), generator=g, dtype=torch.bfloat16).to(device)
+    sign_in = torch.randint(-(1 << 31), (1 << 31) - 1, (K // 32,), generator=g, dtype=torch.int32).to(device)
+    a_i8, scale, s_tok, block_sum = ops.rot_a8_quant(x, sign_in, rot_in=128, a8_block_size=128)
+    s_tok_fp64 = (scale.to(torch.float64) * block_sum.to(torch.float64)).sum(dim=1).to(torch.float32)
+    torch.testing.assert_close(s_tok, s_tok_fp64, rtol=1e-6, atol=1e-5)
+
+    y_rot = torch.randn((M, K), generator=g, dtype=torch.float32).to(device)
+    y_nosign = ops.inv_rot_out(y_rot, None, rot_out=128, out_dtype=torch.float32)
+    y_back = ops.inv_rot_out(y_nosign, None, rot_out=128, out_dtype=torch.float32)
+    torch.testing.assert_close(y_back, y_rot, rtol=1e-5, atol=1e-5)
+    assert a_i8.shape == (M, K)
