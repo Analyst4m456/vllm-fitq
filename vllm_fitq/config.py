@@ -117,6 +117,8 @@ class FitqConfig(QuantizationConfig):
         self._vllm_prefix_to_record: dict[str, FitqTensorRecord] = {}
         self._sign_cpu_cache: dict[str, torch.Tensor] = {}
         self._sign_gpu_cache: dict[tuple[str, torch.device], torch.Tensor] = {}
+        self._signs_by_shard: dict[int, list[tuple[str, str]]] | None = None
+        self._preloaded_sign_shards: set[int] = set()
         self._claimed_tensors: set[str] = set()
         self._fused_gate_up_st_map: dict[str, tuple[str, str, str]] = {}
         self._fused_down_st_map: dict[str, str] = {}
@@ -177,6 +179,8 @@ class FitqConfig(QuantizationConfig):
         )
         mkey = (str(ckpt_dir.resolve()), self.manifest.weights_sha256)
         self._manifest_key = mkey
+        self._signs_by_shard = None
+        self._preloaded_sign_shards.clear()
         FitqConfig._LIVE_BY_MANIFEST.setdefault(mkey, weakref.WeakSet()).add(self)
         self._rebuild_vllm_prefix_map()
         logger.info(
@@ -558,6 +562,56 @@ class FitqConfig(QuantizationConfig):
         )
         return keys
 
+    def _ensure_signs_by_shard(self) -> dict[int, list[tuple[str, str]]]:
+        if self._signs_by_shard is None:
+            man = self._require_manifest()
+            by_shard: dict[int, list[tuple[str, str]]] = {}
+            for sname, srec in man.signs.items():
+                by_shard.setdefault(srec.shard, []).append((sname, srec.parts["bits"]))
+            self._signs_by_shard = by_shard
+        return self._signs_by_shard
+
+    def _preload_sign_shard(self, shard_idx: int) -> None:
+        if shard_idx in self._preloaded_sign_shards:
+            return
+        man = self._require_manifest()
+        shard_path = man.checkpoint_dir / man.shards[shard_idx]["file"]
+        entries = self._ensure_signs_by_shard().get(shard_idx, ())
+        with safe_open(str(shard_path), framework="pt") as sf:
+            avail = set(sf.keys()) if self.allow_partial else None
+            for sname, st_key in entries:
+                if sname in self._sign_cpu_cache:
+                    continue
+                if avail is not None and st_key not in avail:
+                    continue
+                self._sign_cpu_cache[sname] = sf.get_tensor(st_key).contiguous()
+        self._preloaded_sign_shards.add(shard_idx)
+
+    def load_sign_tensor_cpu(self, sign_name: str) -> torch.Tensor:
+        """Load and cache a `signs` U32 bit vector on CPU, preloading its shard once."""
+        cpu_t = self._sign_cpu_cache.get(sign_name)
+        if cpu_t is not None:
+            return cpu_t
+
+        if self._manifest_key is not None:
+            for sib in FitqConfig._LIVE_BY_MANIFEST.get(self._manifest_key, ()):
+                if sib is not self:
+                    sib_t = sib._sign_cpu_cache.get(sign_name)
+                    if sib_t is not None:
+                        self._sign_cpu_cache[sign_name] = sib_t
+                        return sib_t
+
+        man = self._require_manifest()
+        rec = man.signs[sign_name]
+        self._preload_sign_shard(rec.shard)
+        cpu_t = self._sign_cpu_cache.get(sign_name)
+        if cpu_t is None:
+            shard_path, st_key = man.get_sign_part_path(sign_name)
+            with safe_open(str(shard_path), framework="pt") as sf:
+                cpu_t = sf.get_tensor(st_key).contiguous()
+            self._sign_cpu_cache[sign_name] = cpu_t
+        return cpu_t
+
     def load_sign_tensor(self, sign_name: str, device: torch.device) -> torch.Tensor:
         """Load and cache a `signs` U32 bit vector from the safetensors checkpoint."""
         cache_key = (sign_name, device)
@@ -565,14 +619,7 @@ class FitqConfig(QuantizationConfig):
         if cached is not None:
             return cached
 
-        cpu_t = self._sign_cpu_cache.get(sign_name)
-        if cpu_t is None:
-            man = self._require_manifest()
-            shard_path, st_key = man.get_sign_part_path(sign_name)
-            with safe_open(str(shard_path), framework="pt") as sf:
-                cpu_t = sf.get_tensor(st_key).contiguous()
-            self._sign_cpu_cache[sign_name] = cpu_t
-
+        cpu_t = self.load_sign_tensor_cpu(sign_name)
         dev_t = cpu_t.to(device=device, non_blocking=True)
         self._sign_gpu_cache[cache_key] = dev_t
         return dev_t

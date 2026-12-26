@@ -545,3 +545,369 @@ def test_mtp_draft_sibling_config_and_model_prefix_remap(tmp_path: Path):
     assert out["model.hyper_connection_mixer.input_mix_weight_down.weight"].shape == (128, H)
     assert out["model.hyper_connection_mixer.input_mix_weight_down.weight"].dtype == torch.bfloat16
     assert "model.hyper_connection_mixer.input_mix_weight_down.weight.out_signs" not in out
+
+
+def test_sign_shard_preload_opens_each_shard_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Per-expert w2 signs preload each shard once, batch H2D, and share CPU cache across siblings."""
+    from safetensors import safe_open as real_safe_open
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+
+    import vllm_fitq.config as fitq_config_mod
+    from vllm_fitq.moe import FitqMoEMethod
+
+    H, I, E = 256, 256, 16
+    ckpt_dir = tmp_path / "ckpt_sign_preload"
+    raw = [_make_sign_entry("L0.in.experts", 0, H, 128)]
+    for e in range(E):
+        raw.append(_make_sign_entry(f"L0.in.experts.{e}.down", 0, I, 128))
+        raw.append(
+            _make_packed_entry(
+                f"model.layers.0.mlp.experts.{e}.gate_up",
+                0,
+                "experts",
+                2 * I,
+                H,
+                "fq3",
+                "L0.in.experts",
+                128,
+                128,
+            )
+        )
+        raw.append(
+            _make_packed_entry(
+                f"model.layers.0.mlp.experts.{e}.down",
+                0,
+                "experts",
+                H,
+                I,
+                "fq3",
+                f"L0.in.experts.{e}.down",
+                128,
+                128,
+            )
+        )
+    hf_cfg = {
+        "model_type": "qwen3_moe",
+        "vocab_size": 32,
+        "hidden_size": H,
+        "intermediate_size": I,
+        "moe_intermediate_size": I,
+        "num_experts": E,
+        "num_hidden_layers": 1,
+        "torch_dtype": "bfloat16",
+    }
+    _write_fitq2_checkpoint(
+        ckpt_dir,
+        hf_cfg,
+        raw,
+        {
+            "embedding": "model.embed_tokens.weight",
+            "experts": "mlp.experts",
+            "head": "lm_head.weight",
+            "layers": "model.layers.",
+        },
+    )
+
+    open_calls: list[str] = []
+
+    def _counting_safe_open(path, *args, **kwargs):
+        open_calls.append(str(path))
+        return real_safe_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(fitq_config_mod, "safe_open", _counting_safe_open)
+
+    cfg = FitqConfig()
+    cfg.maybe_update_config(str(ckpt_dir))
+
+    # Build a TP=2 rank-1 MoE layer so per-expert sign slicing is also exercised.
+    par_cfg = FusedMoEParallelConfig.make_no_parallel()
+    par_cfg.tp_size = 2
+    par_cfg.tp_rank = 1
+    inter_part = I // 2
+    moe_cfg = FusedMoEConfig(
+        num_experts=E,
+        experts_per_token=2,
+        hidden_dim=H,
+        intermediate_size=inter_part,
+        num_local_experts=E,
+        num_logical_experts=E,
+        activation=MoEActivation.SILU,
+        device="cuda",
+        routing_method=RoutingMethodType.Renormalize,
+        moe_parallel_config=par_cfg,
+        in_dtype=torch.bfloat16,
+    )
+    layer = torch.nn.Module()
+    layer.moe_config = moe_cfg
+    layer.global_num_experts = E
+    layer.ckpt_gate_proj_name = "gate_proj"
+    layer.ckpt_up_proj_name = "up_proj"
+    layer.ckpt_down_proj_name = "down_proj"
+    layer.expert_map = None
+    layer.activation = MoEActivation.SILU
+    layer._map_global_expert_id_to_local_expert_id = lambda ge: ge
+
+    resolved = cfg._resolve_moe_expert_records(layer, "model.layers.0.mlp.experts")
+    assert resolved is not None
+    gate_recs, up_recs, down_recs = resolved
+    method = FitqMoEMethod(
+        cfg,
+        moe_cfg,
+        gate_recs=gate_recs,
+        up_recs=up_recs,
+        down_recs=down_recs,
+        prefix="model.layers.0.mlp.experts",
+    )
+    method.create_weights(
+        layer=layer,
+        num_experts=E,
+        hidden_size=H,
+        intermediate_size_per_partition=inter_part,
+        params_dtype=torch.bfloat16,
+    )
+    layer.cuda()
+    method.process_weights_after_loading(layer)
+
+    # Single shard must have been opened exactly once for all 1 + 16 sign tensors.
+    assert len(open_calls) == 1
+    # Per-expert w2 signs must NOT pollute _sign_gpu_cache.
+    gpu_sign_names = {sn for sn, _dev in cfg._sign_gpu_cache}
+    assert gpu_sign_names == {"L0.in.experts"}
+
+    # Verify bit-exact parity against direct safetensors slices for TP=2 rank 1.
+    words = inter_part // 32
+    expected_rows = []
+    with real_safe_open(str(ckpt_dir / "model.safetensors"), framework="pt") as sf:
+        for e in range(E):
+            full = sf.get_tensor(f"L0.in.experts.{e}.down.signs")
+            expected_rows.append(full[words : 2 * words])
+    expected = torch.stack(expected_rows, dim=0).cuda()
+    assert torch.equal(layer.fitq_w2_sign_in_per_expert, expected)
+
+    # Sibling FitqConfig sharing the manifest must trigger 0 additional safe_open calls.
+    sib_cfg = FitqConfig()
+    sib_cfg.maybe_update_config(str(ckpt_dir))
+    for e in range(E):
+        sib_t = sib_cfg.load_sign_tensor_cpu(f"L0.in.experts.{e}.down")
+        assert torch.equal(sib_t[words : 2 * words], expected_rows[e])
+    assert len(open_calls) == 1
+
+
+def test_moe_vectorized_unit_folding_bit_exact(tmp_path: Path):
+    """Vectorized _fold_group_units matches per-expert scalar mul_ bit-for-bit (mixed codes + EP)."""
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+
+    from vllm_fitq.moe import FitqMoEMethod
+
+    H, I, E = 256, 256, 8
+    ckpt_dir = tmp_path / "ckpt_unit_fold"
+    raw = [_make_sign_entry("L0.in.experts", 0, H, 128)]
+    # Mix fq3, fq4, and plain8 experts with distinct per-expert unit multipliers.
+    expert_specs = [
+        ("fq3", 1.00),
+        ("fq4", 1.00),
+        ("fq3", 1.13),
+        ("plain8", None),
+        ("fq4", 0.87),
+        ("fq3", 0.91),
+        ("plain8", None),
+        ("fq4", 1.29),
+    ]
+    for e, (kind_or_code, umul) in enumerate(expert_specs):
+        raw.append(_make_sign_entry(f"L0.in.experts.{e}.down", 0, I, 128))
+        if kind_or_code == "plain8":
+            raw.append(
+                _make_plain8_entry(
+                    f"model.layers.0.mlp.experts.{e}.gate_proj.weight",
+                    0,
+                    "experts",
+                    I,
+                    H,
+                    "L0.in.experts",
+                    128,
+                    128,
+                )
+            )
+            raw.append(
+                _make_plain8_entry(
+                    f"model.layers.0.mlp.experts.{e}.up_proj.weight",
+                    0,
+                    "experts",
+                    I,
+                    H,
+                    "L0.in.experts",
+                    128,
+                    128,
+                )
+            )
+            raw.append(
+                _make_plain8_entry(
+                    f"model.layers.0.mlp.experts.{e}.down_proj.weight",
+                    0,
+                    "experts",
+                    H,
+                    I,
+                    f"L0.in.experts.{e}.down",
+                    128,
+                    128,
+                )
+            )
+        else:
+            assert umul is not None
+            g_entry = _make_packed_entry(
+                f"model.layers.0.mlp.experts.{e}.gate_proj.weight",
+                0,
+                "experts",
+                I,
+                H,
+                kind_or_code,
+                "L0.in.experts",
+                128,
+                128,
+            )
+            g_entry[1]["unit"] = float(g_entry[1]["unit"]) * umul
+            u_entry = _make_packed_entry(
+                f"model.layers.0.mlp.experts.{e}.up_proj.weight",
+                0,
+                "experts",
+                I,
+                H,
+                kind_or_code,
+                "L0.in.experts",
+                128,
+                128,
+            )
+            # Distinct unit on up_proj vs gate_proj to verify independent half folding.
+            u_entry[1]["unit"] = float(u_entry[1]["unit"]) * (umul * 1.07)
+            d_entry = _make_packed_entry(
+                f"model.layers.0.mlp.experts.{e}.down_proj.weight",
+                0,
+                "experts",
+                H,
+                I,
+                kind_or_code,
+                f"L0.in.experts.{e}.down",
+                128,
+                128,
+            )
+            d_entry[1]["unit"] = float(d_entry[1]["unit"]) * (umul * 0.93)
+            raw.extend([g_entry, u_entry, d_entry])
+
+    hf_cfg = {
+        "model_type": "qwen3_moe",
+        "vocab_size": 32,
+        "hidden_size": H,
+        "intermediate_size": I,
+        "moe_intermediate_size": I,
+        "num_experts": E,
+        "num_hidden_layers": 1,
+        "torch_dtype": "bfloat16",
+    }
+    _write_fitq2_checkpoint(
+        ckpt_dir,
+        hf_cfg,
+        raw,
+        {
+            "embedding": "model.embed_tokens.weight",
+            "experts": "mlp.experts",
+            "head": "lm_head.weight",
+            "layers": "model.layers.",
+        },
+    )
+
+    cfg = FitqConfig()
+    cfg.maybe_update_config(str(ckpt_dir))
+
+    # Simulate EP rank owning non-contiguous global experts [1, 3, 5, 7].
+    local_globals = [1, 3, 5, 7]
+    g2l = {ge: le for le, ge in enumerate(local_globals)}
+    moe_cfg = FusedMoEConfig(
+        num_experts=E,
+        experts_per_token=2,
+        hidden_dim=H,
+        intermediate_size=I,
+        num_local_experts=len(local_globals),
+        num_logical_experts=E,
+        activation=MoEActivation.SILU,
+        device="cuda",
+        routing_method=RoutingMethodType.Renormalize,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        in_dtype=torch.bfloat16,
+    )
+    layer = torch.nn.Module()
+    layer.moe_config = moe_cfg
+    layer.global_num_experts = E
+    layer.ckpt_gate_proj_name = "gate_proj"
+    layer.ckpt_up_proj_name = "up_proj"
+    layer.ckpt_down_proj_name = "down_proj"
+    layer.expert_map = None
+    layer.activation = MoEActivation.SILU
+    layer._map_global_expert_id_to_local_expert_id = lambda ge: g2l.get(ge, -1)
+
+    resolved = cfg._resolve_moe_expert_records(layer, "model.layers.0.mlp.experts")
+    assert resolved is not None
+    gate_recs, up_recs, down_recs = resolved
+    method = FitqMoEMethod(
+        cfg,
+        moe_cfg,
+        gate_recs=gate_recs,
+        up_recs=up_recs,
+        down_recs=down_recs,
+        prefix="model.layers.0.mlp.experts",
+    )
+    method.create_weights(
+        layer=layer,
+        num_experts=len(local_globals),
+        hidden_size=H,
+        intermediate_size_per_partition=I,
+        params_dtype=torch.bfloat16,
+    )
+    layer.cuda()
+
+    torch.manual_seed(42)
+    layer.w13_s_row.data.uniform_(0.01, 0.5)
+    layer.w2_s_row.data.uniform_(0.01, 0.5)
+    w13_ref = layer.w13_s_row.data.clone()
+    w2_ref = layer.w2_s_row.data.clone()
+
+    # Exact scalar reference matching the pre-vectorization implementation.
+    assert method.w13_group is not None
+    for g_e, rec in enumerate(gate_recs):
+        le = g2l.get(g_e, -1)
+        if le != -1 and rec.kind == "packed":
+            cid = CODE_SPECS[rec.code].code_id
+            cu = method.w13_group.unit_by_code[cid]
+            if float(rec.unit) != cu:
+                w13_ref[le, :I].mul_(float(rec.unit) / cu)
+    for g_e, rec in enumerate(up_recs):
+        le = g2l.get(g_e, -1)
+        if le != -1 and rec.kind == "packed":
+            cid = CODE_SPECS[rec.code].code_id
+            cu = method.w13_group.unit_by_code[cid]
+            if float(rec.unit) != cu:
+                w13_ref[le, I : 2 * I].mul_(float(rec.unit) / cu)
+    for g_e, rec in enumerate(down_recs):
+        le = g2l.get(g_e, -1)
+        if le != -1 and rec.kind == "packed":
+            cid = CODE_SPECS[rec.code].code_id
+            cu = method.w2_group.unit_by_code[cid]
+            if float(rec.unit) != cu:
+                w2_ref[le, :H].mul_(float(rec.unit) / cu)
+
+    method.process_weights_after_loading(layer)
+
+    assert torch.equal(layer.w13_s_row.data, w13_ref)
+    assert torch.equal(layer.w2_s_row.data, w2_ref)
+

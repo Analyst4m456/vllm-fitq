@@ -671,20 +671,46 @@ class FitqMoEMethod(FusedMoEMethodBase):
         col_offset: int,
         col_width: int,
     ) -> None:
-        for g_e, rec in enumerate(recs):
-            if rec.kind != "packed":
-                continue
-            local_e = layer._map_global_expert_id_to_local_expert_id(g_e)
-            if local_e == -1:
-                continue
-            assert rec.code is not None and rec.unit is not None
-            cid = CODE_SPECS[rec.code].code_id
-            canon_unit = group.unit_by_code[cid]
-            rec_unit = float(rec.unit)
-            if rec_unit != canon_unit:
-                s_row.data[local_e, col_offset : col_offset + col_width].mul_(
-                    rec_unit / canon_unit
-                )
+        num_local = s_row.shape[0]
+        if num_local == 0:
+            return
+
+        local_to_global = getattr(layer, "_fitq_local_to_global", None)
+        factors = [1.0] * num_local
+        has_diff = False
+
+        if local_to_global is not None:
+            for local_e, g_e in enumerate(local_to_global):
+                rec = recs[g_e]
+                if rec.kind != "packed":
+                    continue
+                assert rec.code is not None and rec.unit is not None
+                cid = CODE_SPECS[rec.code].code_id
+                canon_unit = group.unit_by_code[cid]
+                rec_unit = float(rec.unit)
+                if rec_unit != canon_unit:
+                    factors[local_e] = rec_unit / canon_unit
+                    has_diff = True
+        else:
+            for g_e, rec in enumerate(recs):
+                if rec.kind != "packed":
+                    continue
+                local_e = layer._map_global_expert_id_to_local_expert_id(g_e)
+                if local_e == -1:
+                    continue
+                assert rec.code is not None and rec.unit is not None
+                cid = CODE_SPECS[rec.code].code_id
+                canon_unit = group.unit_by_code[cid]
+                rec_unit = float(rec.unit)
+                if rec_unit != canon_unit:
+                    factors[local_e] = rec_unit / canon_unit
+                    has_diff = True
+
+        if has_diff:
+            scale = torch.tensor(
+                factors, dtype=s_row.dtype, device=s_row.device
+            ).unsqueeze(1)
+            s_row.data[:, col_offset : col_offset + col_width].mul_(scale)
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         device = layer.w2_s_row.device
@@ -704,18 +730,30 @@ class FitqMoEMethod(FusedMoEMethodBase):
         # Fold any per-expert unit differences into s_row per code_id.
         if not self.w13_split:
             assert self.w13_group is not None
-            self._fold_group_units(
-                layer.w13_s_row, self.gate_recs, self.w13_group, layer, 0, inter_part
-            )
-            if self.up_recs:
+            if self.up_recs and all(
+                g is u for g, u in zip(self.gate_recs, self.up_recs)
+            ):
                 self._fold_group_units(
                     layer.w13_s_row,
-                    self.up_recs,
+                    self.gate_recs,
                     self.w13_group,
                     layer,
-                    inter_part,
-                    inter_part,
+                    0,
+                    2 * inter_part,
                 )
+            else:
+                self._fold_group_units(
+                    layer.w13_s_row, self.gate_recs, self.w13_group, layer, 0, inter_part
+                )
+                if self.up_recs:
+                    self._fold_group_units(
+                        layer.w13_s_row,
+                        self.up_recs,
+                        self.w13_group,
+                        layer,
+                        inter_part,
+                        inter_part,
+                    )
         else:
             assert self.w1_group is not None and self.w3_group is not None
             self._fold_group_units(
@@ -771,25 +809,38 @@ class FitqMoEMethod(FusedMoEMethodBase):
                 layer.fitq_w2_sign_in_per_expert = None
             else:
                 num_local = layer._fitq_num_local_experts
-                local_signs: list[torch.Tensor | None] = [None] * num_local
-                for g_e, sign_name in enumerate(self.w2_sign_names):
-                    local_e = layer._map_global_expert_id_to_local_expert_id(g_e)
-                    if local_e == -1:
-                        continue
-                    assert sign_name is not None
-                    sign_full = self.quant_config.load_sign_tensor(sign_name, device)
-                    if self.moe.tp_size > 1:
-                        sign_local = sign_full[
-                            tp_rank * words : (tp_rank + 1) * words
-                        ].contiguous()
-                    else:
-                        sign_local = sign_full
-                    local_signs[local_e] = sign_local
-                if any(s is None for s in local_signs):
+                local_to_global = getattr(layer, "_fitq_local_to_global", None)
+                local_signs_cpu: list[torch.Tensor | None] = [None] * num_local
+                start_w = tp_rank * words
+                end_w = start_w + words
+                if local_to_global is not None:
+                    for local_e, g_e in enumerate(local_to_global):
+                        sign_name = self.w2_sign_names[g_e]
+                        if sign_name is None:
+                            continue
+                        sign_full_cpu = self.quant_config.load_sign_tensor_cpu(sign_name)
+                        local_signs_cpu[local_e] = (
+                            sign_full_cpu[start_w:end_w]
+                            if self.moe.tp_size > 1
+                            else sign_full_cpu
+                        )
+                else:
+                    for g_e, sign_name in enumerate(self.w2_sign_names):
+                        local_e = layer._map_global_expert_id_to_local_expert_id(g_e)
+                        if local_e == -1 or sign_name is None:
+                            continue
+                        sign_full_cpu = self.quant_config.load_sign_tensor_cpu(sign_name)
+                        local_signs_cpu[local_e] = (
+                            sign_full_cpu[start_w:end_w]
+                            if self.moe.tp_size > 1
+                            else sign_full_cpu
+                        )
+                if any(s is None for s in local_signs_cpu):
                     raise FitqManifestError(
                         f"{self.w2_group.label}: missing per-expert w2 sign_in for local experts"
                     )
-                stacked = torch.stack(local_signs, dim=0).contiguous()  # type: ignore[arg-type]
+                stacked_cpu = torch.stack(local_signs_cpu, dim=0).contiguous()  # type: ignore[arg-type]
+                stacked = stacked_cpu.to(device=device, non_blocking=True)
                 layer.register_buffer(
                     "fitq_w2_sign_in_per_expert", stacked, persistent=False
                 )
