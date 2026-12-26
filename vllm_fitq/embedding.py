@@ -90,6 +90,11 @@ class FitqEmbeddingMethod(QuantizeMethodBase):
         layer: torch.nn.Module,
         embed_tokens: torch.nn.Module,
     ) -> torch.nn.Module:
+        # Only alias embed_tokens parameters when lm_head resolved to the same manifest tensor.
+        emb_qm = getattr(embed_tokens, "quant_method", None)
+        emb_rec = getattr(emb_qm, "record", None)
+        if emb_rec is not None and emb_rec.name != self.record.name:
+            return layer
         layer.scales = embed_tokens.scales
         if self.kind == "int8row":
             layer.q = embed_tokens.q

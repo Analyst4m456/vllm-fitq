@@ -1282,11 +1282,9 @@ class FitqMoEMethod(FusedMoEMethodBase):
         else:
             routed_out = w2_out.view(M, top_k, hidden_size).sum(dim=1)
 
-        if shared_experts is not None:
-            s_in = shared_experts_input if shared_experts_input is not None else x
-            shared_out = shared_experts(s_in)
-            if isinstance(shared_out, tuple):
-                shared_out = shared_out[0]
-            routed_out = routed_out + shared_out
-
+        # vLLM's MoERunner orchestrates shared_experts execution under either
+        # NO_OVERLAP or MULTI_STREAM_OVERLAPPED (since mk_can_overlap_shared_experts
+        # is False when moe_kernel is None) and returns (shared_experts.output,
+        # routed_out) separately. apply() must return only routed_out.
+        _ = (shared_experts, shared_experts_input)
         return routed_out

@@ -10,6 +10,7 @@ from torch.nn import Parameter
 
 from vllm.model_executor.layers.linear import (
     LinearMethodBase,
+    MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
@@ -110,6 +111,20 @@ class FitqLinearMethod(LinearMethodBase):
                 "1": 1,
                 "2": 2,
             }
+        elif len(records) == 4:
+            self._shard_id_to_idx = {
+                "q": 0,
+                "k": 1,
+                "v": 2,
+                0: 0,
+                1: 1,
+                2: 2,
+                3: 3,
+                "0": 0,
+                "1": 1,
+                "2": 2,
+                "3": 3,
+            }
         else:
             self._shard_id_to_idx = {i: i for i in range(len(records))}
 
@@ -126,6 +141,7 @@ class FitqLinearMethod(LinearMethodBase):
         is_row_parallel = isinstance(layer, RowParallelLinear)
         is_replicated = isinstance(layer, ReplicatedLinear)
         is_vocab_parallel = isinstance(layer, VocabParallelEmbedding)
+        tp_size = getattr(layer, "tp_size", 1)
 
         if len(output_partition_sizes) == len(self.records):
             part_sizes = list(output_partition_sizes)
@@ -135,6 +151,16 @@ class FitqLinearMethod(LinearMethodBase):
             and sum(r.shape[0] for r in self.records) == output_partition_sizes[0]
         ):
             part_sizes = [r.shape[0] for r in self.records]
+        elif (
+            not is_row_parallel
+            and not is_replicated
+            and all((r.shape[0] % tp_size) == 0 for r in self.records)
+            and sum(r.shape[0] // tp_size for r in self.records)
+            == sum(output_partition_sizes)
+        ):
+            # Multi-partition fused projection where one checkpoint tensor spans
+            # several logical output partitions (e.g. GatedDeltaNet in_proj_qkv + in_proj_z).
+            part_sizes = [r.shape[0] // tp_size for r in self.records]
         elif self.is_uniform_fused:
             part_sizes = list(output_partition_sizes)
         else:
@@ -157,8 +183,6 @@ class FitqLinearMethod(LinearMethodBase):
         assert man is not None
         a8_block = man.resolve_a8_block_size(input_size_per_partition)
         layer._fitq_a8_block_size = 0 if a8_block is None else int(a8_block)
-
-        tp_size = getattr(layer, "tp_size", 1)
 
         if self.is_uniform_fused:
             # Validate TP and per-sub-projection divisibility invariants (FORMAT.md §4).
@@ -480,6 +504,33 @@ class FitqLinearMethod(LinearMethodBase):
 
         return _loader
 
+    def _resolve_hetero_shard_idx(
+        self, layer: torch.nn.Module, loaded_shard_id: object, part_name: str
+    ) -> int:
+        # When a MergedColumnParallelLinear uses multi-partition shard IDs (e.g. (0, 1, 2) and 3
+        # for in_proj_qkv + in_proj_z), match by logical output offset against self.records.
+        out_sizes = getattr(layer, "output_sizes", None)
+        if out_sizes is not None and len(out_sizes) != len(self.records):
+            if isinstance(loaded_shard_id, tuple) and loaded_shard_id:
+                sids = loaded_shard_id
+            elif isinstance(loaded_shard_id, int):
+                sids = (loaded_shard_id,)
+            else:
+                sids = ()
+            if sids:
+                want_off = sum(out_sizes[: sids[0]])
+                want_sz = sum(out_sizes[s] for s in sids)
+                cur_off = 0
+                for idx, rec in enumerate(self.records):
+                    if cur_off == want_off and rec.shape[0] == want_sz:
+                        return idx
+                    cur_off += rec.shape[0]
+        if loaded_shard_id in self._shard_id_to_idx:
+            return self._shard_id_to_idx[loaded_shard_id]
+        raise FitqManifestError(
+            f"{self.prefix}: unknown loaded_shard_id={loaded_shard_id!r} for {part_name}"
+        )
+
     def _make_hetero_loader(self, layer: torch.nn.Module, part_name: str):
         def _loader(
             param: Parameter,
@@ -487,11 +538,7 @@ class FitqLinearMethod(LinearMethodBase):
             loaded_shard_id: object = None,
         ) -> None:
             del param
-            if loaded_shard_id not in self._shard_id_to_idx:
-                raise FitqManifestError(
-                    f"{self.prefix}: unknown loaded_shard_id={loaded_shard_id!r} for {part_name}"
-                )
-            idx = self._shard_id_to_idx[loaded_shard_id]
+            idx = self._resolve_hetero_shard_idx(layer, loaded_shard_id, part_name)
             attr_name = f"{part_name}_{idx}"
             if not hasattr(layer, attr_name):
                 raise FitqManifestError(
@@ -506,7 +553,7 @@ class FitqLinearMethod(LinearMethodBase):
             tp_size = getattr(layer, "tp_size", 1)
             tp_rank = getattr(layer, "tp_rank", 0)
 
-            if not is_replicated and tp_size > 1:
+            if not is_replicated and tp_size > 1 and target.shape != w.shape:
                 if is_row_parallel:
                     if part_name == "streams":
                         shard_kt = target.shape[0]
@@ -515,8 +562,29 @@ class FitqLinearMethod(LinearMethodBase):
                         shard_k = target.shape[1]
                         w = w.narrow(1, tp_rank * shard_k, shard_k)
                     # s_row and out_signs are replicated on RowParallelLinear.
+                elif (
+                    isinstance(loaded_shard_id, tuple)
+                    and isinstance(layer, MergedColumnParallelLinear)
+                    and hasattr(layer, "output_sizes")
+                ):
+                    # Mirror MergedColumnParallelLinear.weight_loader: shard each logical
+                    # sub-partition independently across TP ranks before concatenating.
+                    dim = 1 if part_name == "streams" else 0
+                    pack = 16 if part_name == "streams" else (32 if part_name == "out_signs" else 1)
+                    pieces: list[torch.Tensor] = []
+                    cur = 0
+                    for sid in loaded_shard_id:
+                        full_sub = layer.output_sizes[sid] // pack
+                        part_sub = full_sub // tp_size
+                        sub_slice = w.narrow(dim, cur + tp_rank * part_sub, part_sub)
+                        pieces.append(sub_slice)
+                        cur += full_sub
+                    w = torch.cat(pieces, dim=dim)
                 else:
-                    if isinstance(layer, QKVParallelLinear) and idx in (1, 2):
+                    if (
+                        isinstance(layer, QKVParallelLinear)
+                        or hasattr(layer, "num_kv_head_replicas")
+                    ) and idx in (1, 2):
                         kv_replicas = getattr(layer, "num_kv_head_replicas", 1)
                         shard_rank = tp_rank // kv_replicas
                     else:
@@ -556,6 +624,15 @@ class FitqLinearMethod(LinearMethodBase):
             words = k_part // 32
             return sign_full[tp_rank * words : (tp_rank + 1) * words].contiguous()
         return sign_full
+
+    def tie_weights(
+        self,
+        layer: torch.nn.Module,
+        embed_tokens: torch.nn.Module,
+    ) -> torch.nn.Module:
+        """Keep dedicated packed/plain8 lm_head weights when present in FITQ 2.0 manifest."""
+        del embed_tokens
+        return layer
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self.is_uniform_fused:

@@ -598,11 +598,14 @@ class FitqManifest:
         )
 
     def get_by_prefix(self, prefix: str) -> FitqTensorRecord | None:
-        """Look up a weight tensor record by its vLLM module prefix (without `.weight`)."""
+        """Look up a weight tensor record by its vLLM module prefix (with or without `.weight`)."""
         rec = self._by_prefix.get(prefix)
         if rec is not None:
             return rec
-        return self.tensors.get(f"{prefix}.weight")
+        rec = self.tensors.get(f"{prefix}.weight")
+        if rec is not None:
+            return rec
+        return self.tensors.get(prefix)
 
     def get_sign_part_path(self, sign_name: str) -> tuple[Path, str]:
         """Return ``(shard_path, safetensors_key)`` for a `signs` vector."""
