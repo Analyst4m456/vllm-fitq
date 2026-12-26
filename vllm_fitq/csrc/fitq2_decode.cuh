@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Clean-room FITQ 2.0 15-code LUT-free trellis unpacker (`FORMAT.md` v2.0 §2-§3).
+// Independent FITQ 2.0 15-code LUT-free trellis unpacker (`FORMAT.md` v2.0 §2-§3).
 //
 // P1 optimizations:
 // - Branchless `extract_tile_fine<FQ5>` (0 branches, single LOP3+AND, bit-exact).

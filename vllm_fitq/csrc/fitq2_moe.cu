@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Clean-room FITQ 2.0 Grouped MoE Kernels (uniform, mixed-code, unrotated A16, plain8 A8/A16).
+// Independent FITQ 2.0 Grouped MoE Kernels (uniform, mixed-code, unrotated A16, plain8 A8/A16).
 // Consumes vLLM moe_align_block_size tensors with native padded-slot skip,
 // zero host sync, and 100% CUDA Graph compatibility.
 //

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Clean-room FITQ 2.0 Regime B (prefill & batch-decode) sm_80+ INT8 Tensor Core GEMM
+// Independent FITQ 2.0 Regime B (prefill & batch-decode) sm_80+ INT8 Tensor Core GEMM
 // and plain8_a8 INT8 Tensor Core GEMM (P1 V3):
 // - 128x128x64 (8 warps, 2x4) & 64x128x64 (8 warps, 2x4, 16W/SM) + 32x64 & 16x64 (4 warps)
 // - 3-stage A + 2-stage B + 2-stage W for packed (1 barrier/BK=64, 100% race-free)

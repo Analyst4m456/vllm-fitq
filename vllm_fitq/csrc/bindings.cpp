@@ -20,7 +20,7 @@ c10::ScalarType decode_dtype_code(int64_t code) {
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.doc() = "Clean-room FITQ 2.0 sm_80+ CUDA kernels";
+  m.doc() = "Independent FITQ 2.0 sm_80+ CUDA kernels";
 
   m.def("rot_a8_quant", &vllm_fitq::rot_a8_quant,
         "Stage 1: sign_in + Sylvester FWHT + block-128 dynamic A8 + S_tok");

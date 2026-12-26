@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=68", "wheel", "torch", "ninja"]
+requires = ["setuptools>=77.0.3", "wheel", "torch", "ninja"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-fitq"
 version = "0.1.0"
-description = "Clean-room FITQ 2.0 quantization plugin and sm_80+ CUDA kernels for vLLM"
+description = "Independent FITQ 2.0 quantization plugin and sm_80+ CUDA kernels for vLLM"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]

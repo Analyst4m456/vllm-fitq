@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Clean-room FITQ 2.0 CUDA kernel declarations.
+// Independent FITQ 2.0 CUDA kernel declarations.
 #pragma once
 
 #include <torch/extension.h>

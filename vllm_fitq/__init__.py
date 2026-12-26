@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""vllm-fitq: Clean-room FITQ 2.0 vLLM plugin and sm_80+ CUDA kernels."""
+"""vllm-fitq: Independent FITQ 2.0 vLLM plugin and sm_80+ CUDA kernels."""
 from __future__ import annotations
 
 __version__ = "0.1.0"

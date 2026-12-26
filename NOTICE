@@ -1,4 +1,4 @@
-vllm-fitq — Clean-Room FITQ 2.0 vLLM Plugin and CUDA Kernels
+vllm-fitq — Independent FITQ 2.0 vLLM Plugin and CUDA Kernels
 Copyright 2026 vllm-fitq contributors
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
@@ -9,8 +9,17 @@ Includes or derived from FITQ by Morrowmake (https://github.com/Morrowmake/fitq)
 Apache-2.0 / CC-BY-4.0.
 
 - FITQ 2.0 format specification (`FORMAT.md`) and conformance vectors (`vectors_v2/`):
-  Copyright 2026 Morrowmake, licensed under CC BY 4.0 / Apache-2.0.
+  Copyright 2026 Morrowmake.
+  Licensed under the Creative Commons Attribution 4.0 International License
+  (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/).
+  Modifications / Implementation note: `vllm-fitq` is an independent plugin and
+  CUDA kernel implementation authored from the public FITQ 2.0 `FORMAT.md`
+  specification and verified against `vectors_v2/`. The CC BY 4.0 licensed
+  specification and vectors are referenced as-is without warranty of any kind
+  (CC BY 4.0 §5 Disclaimer of Warranties and Limitation of Liability).
 - FITQ 2.0 trellis codebooks, frozen hash constants, and normative conformance rules:
-  Copyright 2026 Morrowmake, licensed under Apache-2.0.
-- vLLM plugin and quantization interfaces:
-  Copyright contributors to the vLLM project, licensed under Apache-2.0.
+  Copyright 2026 Morrowmake, licensed under the Apache License, Version 2.0
+  (https://www.apache.org/licenses/LICENSE-2.0).
+- vLLM quantization, linear, embedding, and MoE plugin interfaces:
+  Copyright contributors to the vLLM project, licensed under the Apache License,
+  Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0).

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Clean-room FITQ 2.0 Regime A (decode, M <= 4/8) Zero-SMEM Direct-LDG Hybrid Split-K
+// Independent FITQ 2.0 Regime A (decode, M <= 4/8) Zero-SMEM Direct-LDG Hybrid Split-K
 // dp4a GEMV, block-dot conformance kernel, unrotated A16 matmul, plain8, packed dequant,
 // and Zero-SMEM vectorized int8row/packedrow LM-head kernels (P1 V3).
 #include "fitq2_decode.cuh"
