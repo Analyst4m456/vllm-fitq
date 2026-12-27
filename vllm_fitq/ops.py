@@ -526,6 +526,76 @@ def _fake_moe_packed_gemm_mixed_into(
     return None
 
 
+@torch.library.custom_op("vllm_fitq::moe_packed_gemm_mixed_fused_into", mutates_args=("out",))
+def _op_moe_packed_gemm_mixed_fused_into(
+    out: torch.Tensor,
+    a_i8: torch.Tensor,
+    scale: torch.Tensor,
+    s_tok: torch.Tensor,
+    streams_flat: torch.Tensor,
+    expert_stream_offsets: torch.Tensor,
+    expert_code_ids: torch.Tensor,
+    s_row: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    num_valid_tokens: int,
+    top_k: int,
+    a_row_div: int,
+    block_size: int,
+    code_mask: int,
+    code_units: list[float],
+    a8_block_size: int,
+) -> None:
+    _C.moe_packed_gemm_mixed_fused_into(
+        out,
+        a_i8,
+        scale,
+        s_tok,
+        streams_flat,
+        expert_stream_offsets,
+        expert_code_ids,
+        s_row,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        topk_weights,
+        num_valid_tokens,
+        top_k,
+        a_row_div,
+        block_size,
+        code_mask,
+        code_units,
+        a8_block_size,
+    )
+
+
+@_op_moe_packed_gemm_mixed_fused_into.register_fake
+def _fake_moe_packed_gemm_mixed_fused_into(
+    out: torch.Tensor,
+    a_i8: torch.Tensor,
+    scale: torch.Tensor,
+    s_tok: torch.Tensor,
+    streams_flat: torch.Tensor,
+    expert_stream_offsets: torch.Tensor,
+    expert_code_ids: torch.Tensor,
+    s_row: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    num_valid_tokens: int,
+    top_k: int,
+    a_row_div: int,
+    block_size: int,
+    code_mask: int,
+    code_units: list[float],
+    a8_block_size: int,
+) -> None:
+    return None
+
+
 @torch.library.custom_op("vllm_fitq::moe_packed_a16_gemm_into", mutates_args=("out",))
 def _op_moe_packed_a16_gemm_into(
     out: torch.Tensor,
@@ -907,6 +977,50 @@ def moe_packed_gemm_mixed_into(
         block_size,
         target_code_id,
         unit,
+        a8_block_size,
+    )
+
+
+def moe_packed_gemm_mixed_fused_into(
+    out: torch.Tensor,
+    a_i8: torch.Tensor,
+    scale: torch.Tensor,
+    s_tok: torch.Tensor,
+    streams_flat: torch.Tensor,
+    expert_stream_offsets: torch.Tensor,
+    expert_code_ids: torch.Tensor,
+    s_row: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    topk_weights: torch.Tensor | None,
+    num_valid_tokens: int,
+    top_k: int,
+    a_row_div: int,
+    block_size: int,
+    code_mask: int,
+    code_units: list[float],
+    a8_block_size: int = 128,
+) -> None:
+    _op_moe_packed_gemm_mixed_fused_into(
+        out,
+        a_i8,
+        scale,
+        s_tok,
+        streams_flat,
+        expert_stream_offsets,
+        expert_code_ids,
+        s_row,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        topk_weights,
+        num_valid_tokens,
+        top_k,
+        a_row_div,
+        block_size,
+        code_mask,
+        code_units,
         a8_block_size,
     )
 

@@ -290,16 +290,20 @@ class FitqMoEMethod(FusedMoEMethodBase):
                 torch.tensor(local_code_ids, dtype=torch.int32),
                 persistent=False,
             )
-            setattr(layer, f"_fitq_{tag}_code_ids_py", local_code_ids)
-            setattr(
-                layer,
-                f"_fitq_{tag}_local_packed_codes",
-                tuple(
-                    spec
-                    for spec in group.unique_packed_codes
-                    if spec.code_id in local_packed_cids
-                ),
+            local_packed_specs = tuple(
+                spec
+                for spec in group.unique_packed_codes
+                if spec.code_id in local_packed_cids
             )
+            local_code_mask = 0
+            for spec in local_packed_specs:
+                local_code_mask |= 1 << spec.code_id
+            local_code_units = [float(group.unit_by_code.get(cid, 1.0)) for cid in range(15)]
+
+            setattr(layer, f"_fitq_{tag}_code_ids_py", local_code_ids)
+            setattr(layer, f"_fitq_{tag}_local_packed_codes", local_packed_specs)
+            setattr(layer, f"_fitq_{tag}_code_mask", local_code_mask)
+            setattr(layer, f"_fitq_{tag}_code_units", local_code_units)
             setattr(layer, f"_fitq_{tag}_local_has_plain8", local_has_plain8)
 
             if group.unique_packed_codes:
@@ -925,34 +929,34 @@ class FitqMoEMethod(FusedMoEMethodBase):
                 )
                 return out, False
 
-            # Mixed M2 mode (A8): static loop over packed codes hosted on this rank + optional plain8.
+            # Mixed M2 mode (A8): single-launch fused multi-code GEMV (or C++ loop MMA) + optional plain8.
             expert_code_ids = getattr(layer, f"_fitq_{tag}_code_ids")
-            local_packed_codes = getattr(layer, f"_fitq_{tag}_local_packed_codes")
-            if local_packed_codes:
+            code_mask = getattr(layer, f"_fitq_{tag}_code_mask")
+            if code_mask:
                 streams_flat = getattr(layer, f"{tag}_streams")
                 stream_offsets = getattr(layer, f"_fitq_{tag}_stream_offsets")
-                for spec in local_packed_codes:
-                    ops.moe_packed_gemm_mixed_into(
-                        out,
-                        a_i8,
-                        scale,
-                        s_tok,
-                        streams_flat,
-                        stream_offsets,
-                        expert_code_ids,
-                        s_row,
-                        sorted_token_ids,
-                        expert_ids,
-                        num_tokens_post_padded,
-                        topk_weights_flat,
-                        M,
-                        top_k,
-                        a_row_div,
-                        block_size,
-                        spec.code_id,
-                        group.unit_by_code[spec.code_id],
-                        a8_block,
-                    )
+                code_units = getattr(layer, f"_fitq_{tag}_code_units")
+                ops.moe_packed_gemm_mixed_fused_into(
+                    out,
+                    a_i8,
+                    scale,
+                    s_tok,
+                    streams_flat,
+                    stream_offsets,
+                    expert_code_ids,
+                    s_row,
+                    sorted_token_ids,
+                    expert_ids,
+                    num_tokens_post_padded,
+                    topk_weights_flat,
+                    M,
+                    top_k,
+                    a_row_div,
+                    block_size,
+                    code_mask,
+                    code_units,
+                    a8_block,
+                )
             if getattr(layer, f"_fitq_{tag}_local_has_plain8"):
                 q_flat = getattr(layer, f"{tag}_q")
                 q_offsets = getattr(layer, f"_fitq_{tag}_q_offsets")

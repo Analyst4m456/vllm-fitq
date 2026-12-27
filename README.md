@@ -12,7 +12,7 @@ Independent, Apache-2.0, zero-core-patch **vLLM** quantization plugin and `sm_80
   - Normative `fitq_manifest.json` verification (`meta.signature`, layout-invariant `weights_sha256`, `meta.source_files` SHA-256, refusal of `partial`/`trim`/unknown `required_features`/legacy v1 codes/retired kinds).
 - **Dense, MLA, MoE (M1 + M2), and MTP/Speculative Decoding:**
   - Zero-SMEM direct-LDG decode GEMV, `cp.async` + XOR-swizzled `INT8` Tensor Core MMA (`mma.sync.aligned.m16n8k32`), zero-spill grouped MoE kernels, and L2-chunked dequant + cuBLAS fallback.
-  - Both uniform-code (M1) and mixed-code (M2, up to 3 routed-expert codes per layer + `plain8` experts) MoE layers, native Tensor Parallelism / Expert Parallelism, CUDA Graph capture/replay, and multi-token prediction (MTP) sibling draft sharing.
+  - Both uniform-code (M1) and mixed-code (M2, up to 3 routed-expert codes per layer + `plain8` experts) MoE layers via single-launch CTA-uniform fused multi-code decode kernels (`BAND_CORE4` / `BAND_MID8` at 4 CTAs/SM, `BAND_LOW8` / `BAND_HIGH5` at 3 CTAs/SM, plus cross-band fallback), native Tensor Parallelism / Expert Parallelism, CUDA Graph capture/replay, and multi-token prediction (MTP) sibling draft sharing.
   - Fast startup: per-shard `signs` preloading (1 `safe_open` per shard) and vectorized MoE unit folding (`40×256` experts post-load in `0.30s`).
 - **Multi-architecture CUDA build:** Verified zero-warning compilation across `sm_80`, `sm_86`, `sm_89`, `sm_90`, and `sm_120`, with IEEE-754 exact FP32 (no `--use_fast_math`) and `compute-sanitizer` (`memcheck`, `initcheck`, `racecheck`, `synccheck`) 0 errors / 0 hazards.
 
@@ -44,8 +44,8 @@ FITQ_VECTORS_V2_DIR=/path/to/fitq/vectors_v2 pytest tests/ -q
 ```
 
 - All 15 codes verified bit-exact (`0`-diff) against `Morrowmake/fitq` `vectors_v2/e2e_256x512`.
-- Full test suite: `160 passed` (`tests/test_vectors_v2.py`, `tests/test_gemm_parity.py`, `tests/test_vllm_smoke.py`, `tests/test_real_checkpoint_compat.py`, and `tests/test_manifest_normative.py` 36-case `FORMAT.md` refusal/hash suite).
-- `cuobjdump --dump-resource-usage`: 960 kernels, 0 `STACK`/`LOCAL` spills; 0 FP64 SASS instructions in Hadamard kernels.
+- Full test suite: `178 passed` (`tests/test_vectors_v2.py`, `tests/test_gemm_parity.py`, `tests/test_vllm_smoke.py`, `tests/test_real_checkpoint_compat.py`, and `tests/test_manifest_normative.py` 36-case `FORMAT.md` refusal/hash suite).
+- `cuobjdump --dump-resource-usage`: 968 kernels per arch (4,840 across `sm_80;86;89;90;120`), 0 `STACK`/`LOCAL` spills; 0 FP64 SASS instructions in Hadamard kernels.
 - `compute-sanitizer` (`memcheck`, `initcheck`, `racecheck`, `synccheck`): 0 errors, 0 hazards.
 
 ## Benchmarks (`sm_80`, 2× CMP 170HX 80 GiB, 220 W TDP)
@@ -62,6 +62,7 @@ Hardware reference on 220 W CMP 170HX (`sm_80`, GPU 0 126 SMs): cuBLAS BF16 `177
 | Prefill INT8 MMA (`M=4096`) | `8192×8192`, `fq3` / `fq4` | **188.2 TOPS** / **180.3 TOPS** |
 | MoE Grouped GEMV / MMA | `w13` `fq3` (`M=1` / `M=1024`) | `0.0679 ms` / **130.16 TOPS** |
 | MoE Grouped GEMV | `w2` `fq3` (`M=1`) | `0.0237 ms` (**937.1 GB/s**) |
+| MoE M2 Fused Mixed GEMV | `Qwen4-35B` TP=2 `{fq3,fq3p5,fq4}` `w13`/`w2` (`M=1`) | `9.53 us` / `6.66 us` (**2.70× / 2.67×** vs 3-serial) |
 | Kronecker FWHT-128 Hadamard | `inv_rot_out` (`M=4096`) | `93.25 us` (**1,889.1 GB/s**, 97.5% copy BW) |
 | Fallback `plain8_a8` | `M=2048` | **186.46 TOPS** |
 
@@ -84,15 +85,15 @@ Comparing **M1 Uniform** (`--role-widths core=4,experts=3.5`, fast 128-row, no h
 | Metric | FITQ 2.0 M1 Uniform | FITQ 2.0 M2 Mixed + Heal | W8A16 Baseline |
 |---|---:|---:|---:|
 | Weights / GPU (`mtp0` / `mtp2`) | `8.93` / `9.38 GiB` | **`8.87` / `9.33 GiB` (-54.7% / -54.5%)** | `19.56` / `20.50 GiB` |
-| Model Load (`mtp0` / `mtp2`) | — (pre-preload opt) | **`11.44s` / `11.00s`** (Ready `48s` warm) | — (Ready `35s`) |
-| Decode `mtp0` (chat / code) | **`146.2` / `146.2 tok/s`** | `122.2` / `114.3 tok/s` | `142.2` / `141.8 tok/s` |
-| Decode `mtp2` (chat / code) | **`185.8` / `245.5 tok/s`** | `155.1` / `206.7 tok/s` | `179.3` / `240.6 tok/s` |
-| MTP2 Mean Acceptance Length | `1.93` | **`1.94`** (avg `46.8%`) | `1.95` |
-| Prefill `mtp2` (`p4k` / `p16k`) | `9,835` / `9,243 tok/s` | **`10,014` / `9,255 tok/s`** | `11,585` / `10,788 tok/s` |
+| Model Load (`mtp0` / `mtp2`) | — (pre-preload opt) | **`11.48s` / `9.36s`** (Ready `42s` warm) | — (Ready `35s`) |
+| Decode `mtp0` (chat / code) | **`146.2` / `146.2 tok/s`** | `138.3` / `137.7 tok/s` | `142.2` / `141.8 tok/s` |
+| Decode `mtp2` (chat / code) | **`185.8` / `245.5 tok/s`** | `167.6` / `233.6 tok/s` | `179.3` / `240.6 tok/s` |
+| MTP2 Mean Acceptance Length | `1.93` | **`1.97`** (avg `48.5%`) | `1.95` |
+| Prefill `mtp2` (`p4k` / `p16k`) | `9,835` / `9,243 tok/s` | **`10,090` / `9,860 tok/s`** | `11,585` / `10,788 tok/s` |
 | 6,093-tok BF16 KLD (Mean / P50 / P99) | `0.0706` / `0.0107` / `0.7739` | **`0.0510` / `0.0084` / `0.6237`** (-27.7% Mean) | `0.0202` / — / — |
 | 6,093-tok Top-1 Match (`bf16_ppl=1.4567`) | `91.47%` (`PPL 1.5314`) | **`92.39%` (`PPL 1.5153`)** | `95.27%` (`PPL 1.4596`) |
 
-*Trade-off note:* M2 mixed-code (`--max-expert-codes 3` + `+0 B` `fitq heal`) cuts Mean KLD by **-27.7%** and raises Top-1 by **+0.92pp** (beating W4A16-g32 Mixed's `91.19%` Top-1 with **24.5% less VRAM**) with zero prefill slowdown, while trading ~16% decode tok/s for up to 3 per-code MoE dispatches per layer. Use `--max-expert-codes 1` when peak single-stream decode speed matters most, and `--max-expert-codes 3 --heal` for peak quality per byte.
+*Trade-off note:* M2 mixed-code (`--max-expert-codes 3` + `+0 B` `fitq heal`) with single-launch fused multi-code MoE decode cuts Mean KLD by **-27.7%** and raises Top-1 by **+0.92pp** (beating W4A16-g32 Mixed's `91.19%` Top-1 with **24.5% less VRAM**) while reaching **95–97% of M1/W8A16 decode speed** (`+13.2%`/`+20.5%` `mtp0` and `+8.1%`/`+13.0%` `mtp2` over 3-serial per-code dispatch) and outperforming M1 prefill (`10,090` / `9,860 tok/s`). Remaining ~5% decode delta vs M1 (`core=4`) reflects M2's higher-precision auto-allocated core/head layers (`fq5`–`fq6`/`plain8`).
 
 ## License & Attribution
 

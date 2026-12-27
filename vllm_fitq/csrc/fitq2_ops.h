@@ -4,6 +4,7 @@
 
 #include <torch/extension.h>
 #include <optional>
+#include <vector>
 
 namespace vllm_fitq {
 
@@ -195,6 +196,31 @@ void moe_packed_gemm_mixed_into(
     int64_t block_size,
     int64_t target_code_id,
     double unit,
+    int64_t a8_block_size);
+
+// Grouped MoE fused multi-code GEMV/MMA writing in-place into `out` [num_valid_slots, N].
+// Dispatches all packed codes in `code_mask` (bit i = FitqCodeId i) via a single CTA-uniform
+// fused kernel launch for decode GEMV (4 overlapping code bands + exact fallback) and loops
+// per-code inside C++ for prefill MMA.
+void moe_packed_gemm_mixed_fused_into(
+    torch::Tensor out,
+    const torch::Tensor& a_i8,
+    const torch::Tensor& scale,
+    const torch::Tensor& s_tok,
+    const torch::Tensor& streams_flat,
+    const torch::Tensor& expert_stream_offsets,
+    const torch::Tensor& expert_code_ids,
+    const torch::Tensor& s_row,
+    const torch::Tensor& sorted_token_ids,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& num_tokens_post_padded,
+    const std::optional<torch::Tensor>& topk_weights,
+    int64_t num_valid_tokens,
+    int64_t top_k,
+    int64_t a_row_div,
+    int64_t block_size,
+    int64_t code_mask,
+    const std::vector<double>& code_units,
     int64_t a8_block_size);
 
 // Grouped MoE unrotated A16 packed GEMM (rot_in == 1, FORMAT.md §4) writing in-place into `out`.

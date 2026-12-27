@@ -737,3 +737,126 @@ def test_p1_hadamard_fused_and_wide_k_neumaier_stok(K: int, M: int):
     y_back = ops.inv_rot_out(y_nosign, None, rot_out=128, out_dtype=torch.float32)
     torch.testing.assert_close(y_back, y_rot, rtol=1e-5, atol=1e-5)
     assert a_i8.shape == (M, K)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "codes",
+    [
+        ("fq3", "fq3p5", "fq4"),         # BAND_CORE4 (4 CTAs/SM)
+        ("fq2p5", "fq3", "fq3p5"),       # BAND_MID8 (3 CTAs/SM)
+        ("fq3p5", "fq4", "fq4p5"),       # BAND_MID8 (3 CTAs/SM)
+        ("fq0p5", "fq1p5", "fq2p5"),     # BAND_LOW8 (3 CTAs/SM)
+        ("fq4", "fq5", "fq6"),           # BAND_HIGH5 (3 CTAs/SM)
+        ("fq0p5", "fq3", "fq6"),         # Cross-band fallback
+    ],
+)
+@pytest.mark.parametrize("shape_cfg", [(1, 512, 2048, 16), (3, 2048, 256, 16), (12, 256, 512, 64)])
+def test_moe_mixed_fused_bit_exact_and_cuda_graph(codes: tuple[str, ...], shape_cfg: tuple[int, int, int, int]):
+    """Verify fused single-launch M2 mixed-code MoE matches per-code mixed_into bit-for-bit across all bands + plain8."""
+    device = torch.device("cuda")
+    M, N, K, block_size = shape_cfg
+    E, top_k = 12, 4
+    g = torch.Generator(device="cpu").manual_seed(2100 + M + N + K + len(codes) + CODE_SPECS[codes[0]].code_id)
+
+    # Mix all listed packed codes + 1 plain8 expert (cid = -1) to confirm plain8 experts are untouched.
+    expert_kinds = [codes[e % len(codes)] for e in range(E - 1)] + ["plain8"]
+    s_row = (0.03 + 0.08 * torch.rand((E, N), generator=g, dtype=torch.float32)).to(device)
+    x = torch.randn((M, K), generator=g, dtype=torch.bfloat16).to(device)
+    sign_in = torch.randint(-(1 << 31), (1 << 31) - 1, (K // 32,), generator=g, dtype=torch.int32).to(device)
+    a_i8, scale, s_tok, _ = ops.rot_a8_quant(x, sign_in, rot_in=128, a8_block_size=128)
+
+    # Guarantee every code + plain8 is hit in topk_ids.
+    topk_ids = torch.randint(0, E, (M, top_k), generator=g, dtype=torch.int32)
+    topk_ids[0, : min(top_k, len(codes))] = torch.arange(min(top_k, len(codes)), dtype=torch.int32)
+    if top_k > len(codes):
+        topk_ids[0, len(codes)] = E - 1
+    topk_weights = torch.softmax(torch.randn((M, top_k), generator=g), dim=-1).to(device)
+    sorted_token_ids, expert_ids, ntp = _build_aligned_moe_blocks(topk_ids, E, block_size, device)
+
+    stream_parts: list[torch.Tensor] = []
+    q_parts: list[torch.Tensor] = []
+    stream_offsets: list[int] = []
+    q_offsets: list[int] = []
+    code_ids: list[int] = []
+    s_off = 0
+    q_off = 0
+    for kind in expert_kinds:
+        if kind == "plain8":
+            q = torch.randint(0, 256, (N, K), generator=g, dtype=torch.uint8).to(device)
+            q_parts.append(q.reshape(-1))
+            q_offsets.append(q_off)
+            q_off += q.numel()
+            stream_offsets.append(0)
+            code_ids.append(-1)
+        else:
+            spec = CODE_SPECS[kind]
+            st = torch.randint(
+                -(1 << 31), (1 << 31) - 1, (K // 16, N // 16, spec.W), generator=g, dtype=torch.int32
+            ).to(device)
+            stream_parts.append(st.reshape(-1))
+            stream_offsets.append(s_off)
+            s_off += st.numel()
+            q_offsets.append(0)
+            code_ids.append(spec.code_id)
+
+    streams_flat = torch.cat(stream_parts, dim=0)
+    q_flat = torch.cat(q_parts, dim=0)
+    t_s_off = torch.tensor(stream_offsets, device=device, dtype=torch.int64)
+    t_q_off = torch.tensor(q_offsets, device=device, dtype=torch.int64)
+    t_cids = torch.tensor(code_ids, device=device, dtype=torch.int32)
+
+    code_mask = 0
+    code_units = [1.0] * 15
+    for cname in codes:
+        sp = CODE_SPECS[cname]
+        code_mask |= 1 << sp.code_id
+        code_units[sp.code_id] = float(
+            torch.tensor([sp.default_unit_hex], dtype=torch.int32).view(torch.float32).item()
+        )
+
+    out_ref = torch.zeros((M * top_k, N), device=device, dtype=torch.float32)
+    for cname in codes:
+        sp = CODE_SPECS[cname]
+        ops.moe_packed_gemm_mixed_into(
+            out_ref, a_i8, scale, s_tok, streams_flat, t_s_off, t_cids, s_row,
+            sorted_token_ids, expert_ids, ntp, topk_weights.view(-1),
+            M, top_k, top_k, block_size, sp.code_id, code_units[sp.code_id], 128,
+        )
+    ops.moe_plain8_gemm_into(
+        out_ref, a_i8, scale, q_flat, t_q_off, t_cids, s_row,
+        sorted_token_ids, expert_ids, ntp, topk_weights.view(-1),
+        M, top_k, top_k, block_size, 128,
+    )
+
+    out_fused = torch.zeros_like(out_ref)
+    ops.moe_packed_gemm_mixed_fused_into(
+        out_fused, a_i8, scale, s_tok, streams_flat, t_s_off, t_cids, s_row,
+        sorted_token_ids, expert_ids, ntp, topk_weights.view(-1),
+        M, top_k, top_k, block_size, code_mask, code_units, 128,
+    )
+    ops.moe_plain8_gemm_into(
+        out_fused, a_i8, scale, q_flat, t_q_off, t_cids, s_row,
+        sorted_token_ids, expert_ids, ntp, topk_weights.view(-1),
+        M, top_k, top_k, block_size, 128,
+    )
+    assert torch.equal(out_fused, out_ref), f"Fused M2 output differed from per-code mixed_into for {codes}"
+
+    # Verify CUDA Graph capture & replay on fused single-launch op.
+    g_out = torch.zeros_like(out_ref)
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph):
+        ops.moe_packed_gemm_mixed_fused_into(
+            g_out, a_i8, scale, s_tok, streams_flat, t_s_off, t_cids, s_row,
+            sorted_token_ids, expert_ids, ntp, topk_weights.view(-1),
+            M, top_k, top_k, block_size, code_mask, code_units, 128,
+        )
+        ops.moe_plain8_gemm_into(
+            g_out, a_i8, scale, q_flat, t_q_off, t_cids, s_row,
+            sorted_token_ids, expert_ids, ntp, topk_weights.view(-1),
+            M, top_k, top_k, block_size, 128,
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(g_out, out_ref)

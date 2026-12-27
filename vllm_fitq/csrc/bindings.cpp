@@ -3,6 +3,7 @@
 #include "fitq2_ops.h"
 
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 #include <torch/extension.h>
 
 namespace {
@@ -150,6 +151,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
   m.def("moe_packed_gemm_mixed_into", &vllm_fitq::moe_packed_gemm_mixed_into,
         "Grouped MoE mixed-code GEMV/MMA writing in-place into out (CUDA Graph safe)");
+
+  m.def("moe_packed_gemm_mixed_fused_into", &vllm_fitq::moe_packed_gemm_mixed_fused_into,
+        "Grouped MoE fused multi-code GEMV/MMA writing in-place into out (single-launch decode, CUDA Graph safe)");
 
   m.def("moe_packed_a16_gemm_into", &vllm_fitq::moe_packed_a16_gemm_into,
         "Grouped MoE unrotated A16 packed GEMM writing in-place into out (rot_in == 1)");
