@@ -14,7 +14,7 @@ Independent, Apache-2.0, zero-core-patch **vLLM** quantization plugin and `sm_80
   - Zero-SMEM direct-LDG decode GEMV, `cp.async` + XOR-swizzled `INT8` Tensor Core MMA (`mma.sync.aligned.m16n8k32`), zero-spill grouped MoE kernels, and L2-chunked dequant + cuBLAS fallback.
   - Both uniform-code (M1) and mixed-code (M2, up to 3 routed-expert codes per layer + `plain8` experts) MoE layers via single-launch CTA-uniform fused multi-code decode kernels (`BAND_CORE4` / `BAND_MID8` at 4 CTAs/SM, `BAND_LOW8` / `BAND_HIGH5` at 3 CTAs/SM, plus cross-band fallback), native Tensor Parallelism / Expert Parallelism, CUDA Graph capture/replay, and multi-token prediction (MTP) sibling draft sharing.
   - Fast startup: per-shard `signs` preloading (1 `safe_open` per shard) and vectorized MoE unit folding (`40×256` experts post-load in `0.30s`).
-- **Multi-architecture CUDA build:** Verified zero-warning compilation across `sm_80`, `sm_86`, `sm_89`, `sm_90`, and `sm_120`, with IEEE-754 exact FP32 (no `--use_fast_math`) and `compute-sanitizer` (`memcheck`, `initcheck`, `racecheck`, `synccheck`) 0 errors / 0 hazards.
+- **Multi-architecture CUDA build:** Verified zero-warning compilation and `0 STACK`/`LOCAL` spills across `sm_80`, `sm_86`, `sm_89`, `sm_90`, and `sm_120` (IEEE-754 exact FP32, no `--use_fast_math`), with real-silicon runtime, `pytest` (`178 passed`), `compute-sanitizer` (0 errors / 0 hazards), and live `vllm 0.36.0` serving verified on both **Ampere (`sm_80`)** and **Blackwell (`sm_120`)**.
 
 ## Build & Install
 
@@ -44,9 +44,9 @@ FITQ_VECTORS_V2_DIR=/path/to/fitq/vectors_v2 pytest tests/ -q
 ```
 
 - All 15 codes verified bit-exact (`0`-diff) against `Morrowmake/fitq` `vectors_v2/e2e_256x512`.
-- Full test suite: `178 passed` (`tests/test_vectors_v2.py`, `tests/test_gemm_parity.py`, `tests/test_vllm_smoke.py`, `tests/test_real_checkpoint_compat.py`, and `tests/test_manifest_normative.py` 36-case `FORMAT.md` refusal/hash suite).
+- Full test suite: `178 passed` on both **Ampere (`sm_80`, CMP 170HX)** and **Blackwell (`sm_120`, RTX 5060)** (`tests/test_vectors_v2.py`, `tests/test_gemm_parity.py`, `tests/test_vllm_smoke.py`, `tests/test_real_checkpoint_compat.py`, and `tests/test_manifest_normative.py` 36-case `FORMAT.md` refusal/hash suite).
 - `cuobjdump --dump-resource-usage`: 968 kernels per arch (4,840 across `sm_80;86;89;90;120`), 0 `STACK`/`LOCAL` spills; 0 FP64 SASS instructions in Hadamard kernels.
-- `compute-sanitizer` (`memcheck`, `initcheck`, `racecheck`, `synccheck`): 0 errors, 0 hazards.
+- `compute-sanitizer` (`memcheck`, `initcheck`, `racecheck`, `synccheck`): 0 errors, 0 hazards on both `sm_80` and `sm_120`.
 
 ## Benchmarks (`sm_80`, 2× CMP 170HX 80 GiB, 220 W TDP)
 
@@ -77,6 +77,16 @@ Hardware reference on 220 W CMP 170HX (`sm_80`, GPU 0 126 SMs): cuBLAS BF16 `177
 | Decode `B=32` | `3,764.05 tok/s` | `3,976.82 tok/s` | 94.6% |
 | Prefill (`B1_L2048` / `B1_L4000`) | `15,090` / `14,952 tok/s` | `17,152` / `17,385 tok/s` | 88.0% / 86.0% |
 | Quality (`fitq eval`, 93,447 tok) | KL `0.0545`, Top-1 `93.54%`, Top-5 `99.80%` | PPL `5.601` → `5.753` | +2.70% PPL |
+
+#### Dense `Qwen/Qwen3-4B` on Consumer Blackwell (`sm_120`, 1× RTX 5060 LP 8 GiB, 123 W TDP, TP=1)
+
+Same `Qwen3-4B` `3.5 bpw` checkpoint (`2.14 GiB` weights loaded in `1.49s`, `0.07 GiB` CUDA Graph, `23,552` KV tokens at 8K context on stock `vllm 0.36.0`):
+
+| Metric | FITQ 2.0 (`vllm-fitq`, `sm_120`) |
+|---|---:|
+| Decode `B=1` (128 tok) | **`149.29 tok/s`** (`6.70 ms/step`) |
+| Decode `B=8` (1,024 tok) | **`1,072.49 tok/s`** (`7.46 ms/step`) |
+| Prefill (`1,776 tok`) | **`7,034.0 tok/s`** (`0.2525s`) |
 
 #### MoE `Qwen4-35B-A3B` (`40×256` experts, TP=2, Engram disk-offloaded)
 
