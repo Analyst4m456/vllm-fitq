@@ -10,6 +10,7 @@ from torch.nn import Parameter
 
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
+    MoEActivation,
     apply_moe_activation,
 )
 from vllm.model_executor.layers.fused_moe.config import (
@@ -872,9 +873,14 @@ class FitqMoEMethod(FusedMoEMethodBase):
         n_dim: int,
         out_dtype: torch.dtype,
         zero_init_for_ep: bool,
+        bf16_rot_out: bool = False,
     ) -> tuple[torch.Tensor, bool]:
         """Run one MoE projection group; returns `(out, may_have_uninit_ep_slots)`."""
-        gemm_dtype = torch.float32 if group.rot_out > 1 else out_dtype
+        gemm_dtype = (
+            torch.bfloat16
+            if (group.rot_out == 128 and bf16_rot_out and out_dtype == torch.bfloat16)
+            else (torch.float32 if group.rot_out > 1 else out_dtype)
+        )
         s_row = getattr(layer, f"{tag}_s_row")
 
         if group.rot_in > 1:
@@ -1093,9 +1099,17 @@ class FitqMoEMethod(FusedMoEMethodBase):
         has_ep = layer.expert_map is not None
 
         # Align routed token slots by expert without host synchronization (CUDA Graph safe).
-        # Roofline knee: switch from fast Split-K dp4a GEMV (block_size=16) to INT8 MMA (block_size=64)
-        # once average routed tokens per expert exceeds 4 (eliminates >95% zero-padding on high-E MoEs).
-        block_size = 16 if (M * top_k <= 4 * layer.global_num_experts) else 64
+        # 3-tier roofline dispatch (validated on sm_80 across E=128..384):
+        #   slots <= E/3  : block_size=4  (Split-K/4W dp4a GEMV; eliminates Zipf serial stragglers)
+        #   slots <= 40*E : block_size=16 (BM=16xBN=128 INT8 MMA; avoids tail-expert padding under Zipf)
+        #   slots >  40*E : block_size=64 (BM=64xBN=128 INT8 MMA; full long-prefill weight reuse)
+        routed_slots = M * top_k
+        if routed_slots <= layer.global_num_experts // 3:
+            block_size = 4
+        elif routed_slots <= 40 * layer.global_num_experts:
+            block_size = 16
+        else:
+            block_size = 64
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
             topk_ids,
             block_size,
@@ -1120,7 +1134,34 @@ class FitqMoEMethod(FusedMoEMethodBase):
             else:
                 flat_local_experts = flat_e
 
+        qcfg = self.get_fused_moe_quant_config(layer)
+        assert qcfg is not None
+        act_cfg = ApplyMoEActivationConfig.from_configs(self.moe, qcfg)
+        can_fuse_mid_silu = (
+            not self.w13_split
+            and self.moe.is_act_and_mul
+            and self.w13_group is not None
+            and self.w13_group.rot_out == 128
+            and self.w2_group.rot_in == 128
+            and layer._fitq_w2_a8_block == 128
+            and (inter_part % 128) == 0
+            and layer.activation == MoEActivation.SILU
+            and (
+                act_cfg.clamp_limit is None
+                or isinstance(act_cfg.clamp_limit, (int, float))
+            )
+            and (
+                (self.w2_shared_sign and layer.fitq_w2_sign_in is not None)
+                or (
+                    not self.w2_shared_sign
+                    and layer.fitq_w2_sign_in_per_expert is not None
+                )
+            )
+        )
+
         # ---- Stage 1 + W13 GEMM (gate_up, or split w1 + w3 fallback) ----
+        a8_w2: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        act_out: torch.Tensor | None = None
         if not self.w13_split:
             assert self.w13_group is not None
             a8_w13: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
@@ -1151,19 +1192,44 @@ class FitqMoEMethod(FusedMoEMethodBase):
                 layer._fitq_w13_n,
                 out_dtype,
                 has_ep,
+                bf16_rot_out=can_fuse_mid_silu,
             )
-            if self.w13_group.rot_out > 1:
+            if can_fuse_mid_silu:
                 assert flat_local_experts is not None
-                w13_out = ops.moe_inv_rot_out(
+                w2_sign_t = (
+                    layer.fitq_w2_sign_in
+                    if self.w2_shared_sign
+                    else layer.fitq_w2_sign_in_per_expert
+                )
+                assert w2_sign_t is not None
+                clamp_val = (
+                    0.0 if act_cfg.clamp_limit is None else float(act_cfg.clamp_limit)
+                )
+                a2, sc2, st2, _ = ops.moe_inv_rot_silu_rot_a8(
                     w13_out,
                     layer.w13_out_signs,
+                    w2_sign_t,
                     flat_local_experts,
-                    self.w13_group.rot_out,
-                    out_dtype,
+                    self.w2_shared_sign,
+                    128,
+                    128,
+                    128,
+                    clamp_val,
                 )
-            elif may_have_uninit:
-                assert local_mask_flat is not None
-                w13_out = torch.where(local_mask_flat, w13_out, 0)
+                a8_w2 = (a2, sc2, st2)
+            else:
+                if self.w13_group.rot_out > 1:
+                    assert flat_local_experts is not None
+                    w13_out = ops.moe_inv_rot_out(
+                        w13_out,
+                        layer.w13_out_signs,
+                        flat_local_experts,
+                        self.w13_group.rot_out,
+                        out_dtype,
+                    )
+                elif may_have_uninit:
+                    assert local_mask_flat is not None
+                    w13_out = torch.where(local_mask_flat, w13_out, 0)
         else:
             assert self.w1_group is not None and self.w3_group is not None
             a8_w1: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
@@ -1258,49 +1324,48 @@ class FitqMoEMethod(FusedMoEMethodBase):
 
             w13_out = torch.cat([w1_out, w3_out], dim=1)
 
-        # ---- Activation (SiLU-and-mul, GELU-and-mul, SwiGLU, etc.) ----
-        act_out = torch.empty(
-            (M * top_k, inter_part), device=x.device, dtype=out_dtype
-        )
-        qcfg = self.get_fused_moe_quant_config(layer)
-        assert qcfg is not None
-        act_cfg = ApplyMoEActivationConfig.from_configs(self.moe, qcfg)
-        act_out = apply_moe_activation(
-            layer.activation,
-            act_out,
-            w13_out,
-            activation_config=act_cfg,
-            topk_ids=topk_ids,
-            expert_map=layer.expert_map,
-        )
+        # ---- Activation + W2 Stage 1 (when not already fused above) ----
+        if a8_w2 is None:
+            act_out = torch.empty(
+                (M * top_k, inter_part), device=x.device, dtype=out_dtype
+            )
+            act_out = apply_moe_activation(
+                layer.activation,
+                act_out,
+                w13_out,
+                activation_config=act_cfg,
+                topk_ids=topk_ids,
+                expert_map=layer.expert_map,
+            )
+            if self.w2_group.rot_in > 1:
+                if self.w2_shared_sign:
+                    a2, sc2, st2, _ = ops.rot_a8_quant(
+                        act_out,
+                        layer.fitq_w2_sign_in,
+                        self.w2_group.rot_in,
+                        layer._fitq_w2_a8_block,
+                    )
+                else:
+                    assert flat_local_experts is not None
+                    a2, sc2, st2, _ = ops.moe_rot_a8_quant(
+                        act_out,
+                        layer.fitq_w2_sign_in_per_expert,
+                        flat_local_experts,
+                        self.w2_group.rot_in,
+                        layer._fitq_w2_a8_block,
+                    )
+                a8_w2 = (a2, sc2, st2)
 
-        # ---- Stage 1 + W2 GEMM (down) ----
-        a8_w2: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-        if self.w2_group.rot_in > 1:
-            if self.w2_shared_sign:
-                a2, sc2, st2, _ = ops.rot_a8_quant(
-                    act_out,
-                    layer.fitq_w2_sign_in,
-                    self.w2_group.rot_in,
-                    layer._fitq_w2_a8_block,
-                )
-            else:
-                assert flat_local_experts is not None
-                a2, sc2, st2, _ = ops.moe_rot_a8_quant(
-                    act_out,
-                    layer.fitq_w2_sign_in_per_expert,
-                    flat_local_experts,
-                    self.w2_group.rot_in,
-                    layer._fitq_w2_a8_block,
-                )
-            a8_w2 = (a2, sc2, st2)
-
+        can_fuse_w2_combine = (
+            self.w2_group.rot_out == 128 and (hidden_size % 128) == 0
+        )
         w2_weights = None if self.w2_group.rot_out > 1 else topk_weights.reshape(-1)
+        w2_x_in = x if act_out is None else act_out
         w2_out, _ = self._run_expert_group(
             layer,
             self.w2_group,
             "w2",
-            act_out,
+            w2_x_in,
             a8_w2,
             sorted_token_ids,
             expert_ids,
@@ -1314,28 +1379,42 @@ class FitqMoEMethod(FusedMoEMethodBase):
             hidden_size,
             out_dtype,
             has_ep,
+            bf16_rot_out=can_fuse_w2_combine,
         )
 
-        if self.w2_group.rot_out > 1:
+        if can_fuse_w2_combine:
             assert flat_local_experts is not None
-            w2_out = ops.moe_inv_rot_out(
+            routed_out = ops.moe_inv_rot_out_combine(
                 w2_out,
                 layer.w2_out_signs,
                 flat_local_experts,
-                self.w2_group.rot_out,
+                topk_weights.reshape(-1),
+                M,
+                top_k,
+                128,
                 out_dtype,
             )
-            w2_out = w2_out * topk_weights.reshape(-1, 1).to(out_dtype)
-
-        # Safe EP combine using torch.where (eliminates NaN * 0 hazard on non-local slots).
-        if has_ep:
-            assert local_mask_flat is not None
-            local_mask = local_mask_flat.view(M, top_k, 1)
-            routed_out = torch.where(
-                local_mask, w2_out.view(M, top_k, hidden_size), 0
-            ).sum(dim=1)
         else:
-            routed_out = w2_out.view(M, top_k, hidden_size).sum(dim=1)
+            if self.w2_group.rot_out > 1:
+                assert flat_local_experts is not None
+                w2_out = ops.moe_inv_rot_out(
+                    w2_out,
+                    layer.w2_out_signs,
+                    flat_local_experts,
+                    self.w2_group.rot_out,
+                    out_dtype,
+                )
+                w2_out = w2_out * topk_weights.reshape(-1, 1).to(out_dtype)
+
+            # Safe EP combine using torch.where (eliminates NaN * 0 hazard on non-local slots).
+            if has_ep:
+                assert local_mask_flat is not None
+                local_mask = local_mask_flat.view(M, top_k, 1)
+                routed_out = torch.where(
+                    local_mask, w2_out.view(M, top_k, hidden_size), 0
+                ).sum(dim=1)
+            else:
+                routed_out = w2_out.view(M, top_k, hidden_size).sum(dim=1)
 
         # vLLM's MoERunner orchestrates shared_experts execution under either
         # NO_OVERLAP or MULTI_STREAM_OVERLAPPED (since mk_can_overlap_shared_experts

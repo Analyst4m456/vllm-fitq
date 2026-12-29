@@ -44,6 +44,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         },
         "Stage 4 (MoE): per-expert inverse output Sylvester FWHT + out_signs");
 
+  m.def("moe_inv_rot_out_combine",
+        [](const torch::Tensor& y_rot, const torch::Tensor& out_signs,
+           const torch::Tensor& expert_per_row, const torch::Tensor& topk_weights,
+           int64_t num_tokens, int64_t top_k, int64_t rot_out, int64_t out_dtype_code) {
+          return vllm_fitq::moe_inv_rot_out_combine(
+              y_rot, out_signs, expert_per_row, topk_weights,
+              num_tokens, top_k, rot_out, decode_dtype_code(out_dtype_code));
+        },
+        "Fused Stage 4 (MoE w2): inv_rot_out(128) + topk_weights + FP32-accumulated combine");
+
+  m.def("moe_inv_rot_silu_rot_a8", &vllm_fitq::moe_inv_rot_silu_rot_a8,
+        "Fused mid-MoE: w13 inv_rot_out(128) + SiLU-and-mul (optional clamp) + w2 rot_a8_quant(128)");
+
   m.def("packed_gemv",
         [](const torch::Tensor& a_i8, const torch::Tensor& scale, const torch::Tensor& s_tok,
            const torch::Tensor& streams, const torch::Tensor& s_row,

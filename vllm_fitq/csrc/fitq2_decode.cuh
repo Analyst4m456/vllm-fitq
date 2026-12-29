@@ -4,9 +4,9 @@
 // P1 optimizations:
 // - Branchless `extract_tile_fine<FQ5>` (0 branches, single LOP3+AND, bit-exact).
 // - Compile-time `kFitqK0Val` / `kFitqK1Val` eliminating __constant__ bank replays.
-// - Half-warp register + `__shfl_sync` coarse decode + row-hoisted pre-scaled fine
-//   extraction (`decode_tile_row_shfl`) across all 15 codes (1 LDS.32 + 1 SHFL for
-//   kKSc=8/kL=32 codes fq2/3/4/5/6, 0 smem bank conflicts, ITS-safe half_mask).
+// - Half-warp register + `__shfl_sync` coarse decode (`decode_raw_tile_shfl`, 1 SHFL
+//   62-bit period-4 window for kWc=20 codes fq2p5/fq4p5) and zero-SHFL direct-LDS
+//   SMEM coarse decode + row-hoisted pre-scaled fine extraction (`decode_tile_row_shfl`).
 #pragma once
 
 #include <cuda_runtime.h>
@@ -217,13 +217,18 @@ __device__ __forceinline__ FitqRawTile<CodeId> load_raw_tile_ldg(
     const uint32_t* __restrict__ tile_g, int r) {
   using T = FitqCodeTraits<CodeId>;
   FitqRawTile<CodeId> raw{};
-  if constexpr (T::kWc >= 16) {
+  if constexpr (T::kWc > 16) {
+    // kWc=20, kKSc=10, kL=32 (FQ2P5, FQ4P5): unconditional adjacent pair in [0..19].
+    // Single base pointer, zero predicate/branch divergence, safe for Aligned8=false too.
+    static_assert(T::kWc == 20 && T::kKSc == 10 && T::kL == 32,
+                  "kWc > 16 fast loader assumes kWc=20, kKSc=10, kL=32");
+    const uint32_t* cp = tile_g + (r + (r >> 2));
+    raw.wc0 = __ldg(cp);
+    raw.wc1 = __ldg(cp + 1);
+  } else if constexpr (T::kWc == 16) {
     raw.wc0 = __ldg(tile_g + r);
   } else {
     raw.wc0 = (r < T::kWc) ? __ldg(tile_g + r) : 0u;
-  }
-  if constexpr (T::kWc > 16) {
-    raw.wc1 = (r < (T::kWc - 16)) ? __ldg(tile_g + 16 + r) : 0u;
   }
   if constexpr (T::kFBits == 1) {
     raw.wf0 = __ldg(tile_g + T::kWc + (r >> 1));
@@ -355,27 +360,24 @@ __device__ __forceinline__ void decode_raw_tile_shfl(
         st[j] = win;
       }
     } else {
-      int s0_0 = (4 * r + 1) * T::kKSc - T::kL;
-      if (s0_0 < 0) s0_0 += T::kCoarseBits;
-      int j0 = s0_0 >> 5;
-      int off0 = s0_0 & 31;
-      int j1 = (j0 + 1 == T::kWc) ? 0 : (j0 + 1);
-      int j2 = (j1 + 1 == T::kWc) ? 0 : (j1 + 1);
-      auto fetch20 = [&](int idx) -> uint32_t {
-        uint32_t lv = __shfl_sync(kShflMask, raw.wc0, idx & 15, 16);
-        uint32_t hv = __shfl_sync(kShflMask, raw.wc1, idx & 3, 16);
-        return (idx < 16) ? lv : hv;
-      };
-      uint32_t w0 = fetch20(j0);
-      uint32_t w1 = fetch20(j1);
-      uint32_t w2 = fetch20(j2);
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        int bo = off0 + j * T::kKSc;
-        uint32_t hi = (bo < 32) ? w0 : w1;
-        uint32_t lo = (bo < 32) ? w1 : w2;
-        st[j] = __funnelshift_l(lo, hi, bo & 31);
-      }
+      static_assert(T::kWc == 20 && T::kKSc == 10 && T::kL == 32,
+                    "kWc > 16 fast decoder assumes kWc=20, kKSc=10, kL=32");
+      int q = r & 3;
+      bool is_q3 = (q == 3);
+      uint32_t a = raw.wc0;
+      uint32_t b = raw.wc1;
+      // st[3] is independent of SHFL -> overlaps coarse hash IMADs with SHFL latency.
+      st[3] = __funnelshift_lc(b, a, (q + 1) << 3);
+      uint32_t send = is_q3 ? b : a;
+      uint32_t w_prev = __shfl_sync(kShflMask, send, (r - 1) & 15, 16);
+      uint32_t w0 = is_q3 ? a : w_prev;
+      uint32_t w1 = is_q3 ? b : a;
+      int off0 = (8 * q + 10) & 31;  // {10, 18, 26, 2}
+      uint32_t hi64 = __funnelshift_l(w1, w0, off0);
+      uint32_t lo64 = __funnelshift_l(b, w1, off0);
+      st[0] = hi64;
+      st[1] = __funnelshift_l(lo64, hi64, 10);
+      st[2] = __funnelshift_l(lo64, hi64, 20);
     }
 
     uint32_t fw_val[4];
@@ -451,9 +453,10 @@ __device__ __forceinline__ void decode_raw_tile_shfl(
   }
 }
 
-// Half-warp-cooperative fast decoder (ALL 16 lanes r=0..15 in `half_mask` MUST call together!).
-// Uses 1-2 LDS.32 + __shfl_sync for coarse states and row-hoisted pre-scaled fine extraction.
-// `tile_w` must be 8-byte aligned in shared memory (guaranteed by alignas(16) and even kW).
+// Shared-memory fast row decoder (all callers pass 16B-aligned SMEM `tile_w`).
+// Uses direct zero-SHFL LDS.32 loads for coarse states (0 SHFL, 0 cold ITS stubs,
+// 0 branch divergence) and row-hoisted pre-scaled fine extraction.
+// `half_mask` is retained in the signature for API compatibility.
 template <int CodeId, bool SignedI8 = true>
 __device__ __forceinline__ void decode_tile_row_shfl(
     const uint32_t* __restrict__ tile_w,
@@ -461,17 +464,17 @@ __device__ __forceinline__ void decode_tile_row_shfl(
     unsigned half_mask,
     uint32_t out_q4[4]) {
   using T = FitqCodeTraits<CodeId>;
+  (void)half_mask;
 
   if constexpr (T::kV == 16) {
     // 1 step produces all 16 values of row `r` (kWc = 4 for fq0p5, 6 for fq0p75).
-    uint32_t w_cur = (r < T::kWc) ? tile_w[r] : 0u;
     int s0 = (r + 1) * T::kKSc - T::kL;
     if (s0 < 0) s0 += T::kCoarseBits;
     int j = s0 >> 5;
     int off = s0 & 31;
     int j1 = (j + 1 == T::kWc) ? 0 : (j + 1);
-    uint32_t hi = __shfl_sync(half_mask, w_cur, j, 16);
-    uint32_t lo = __shfl_sync(half_mask, w_cur, j1, 16);
+    uint32_t hi = tile_w[j];
+    uint32_t lo = tile_w[j1];
     uint32_t st = __funnelshift_l(lo, hi, off);
     uint32_t A = st * fitq_k0_dyn(r);
     if constexpr (T::kFamily == FAM_V16_LIN) {
@@ -488,27 +491,26 @@ __device__ __forceinline__ void decode_tile_row_shfl(
     }
   } else if constexpr (T::kV == 8) {
     // 2 steps per row (`2*r`, `2*r + 1`), each producing 2 quads (8 values).
-    uint32_t w_cur = (r < T::kWc) ? tile_w[r] : 0u;
     uint32_t st[2];
     if constexpr (T::kKSc == 8 && T::kL == 32) {
-      // FQ1 (kWc = 8): 1 LDS.32 + 2 SHFL
+      // FQ1 (kWc = 8): 2 direct LDS.32 (0 SHFL, conflict-free 2-way SMEM broadcast).
       int q = r >> 1;
       int odd = r & 1;
-      uint32_t w_prev = __shfl_sync(half_mask, w_cur, (q - 1) & 7, 16);
-      uint32_t w_me = __shfl_sync(half_mask, w_cur, q, 16);
+      uint32_t w_prev = tile_w[(q - 1) & 7];
+      uint32_t w_me = tile_w[q];
       st[0] = __funnelshift_l(w_me, w_prev, odd ? 24 : 8);
       st[1] = odd ? w_me : __funnelshift_l(w_me, w_prev, 16);
     } else {
-      // FQ1P25 (kWc=10, kKSc=10), FQ1P5 (kWc=12, kKSc=12): 1 LDS.32 + 3 SHFL
+      // FQ1P25 (kWc=10, kKSc=10), FQ1P5 (kWc=12, kKSc=12): 3 direct LDS.32 (0 SHFL).
       int s0_0 = (2 * r + 1) * T::kKSc - T::kL;
       if (s0_0 < 0) s0_0 += T::kCoarseBits;
       int j0 = s0_0 >> 5;
       int off0 = s0_0 & 31;
       int j1 = (j0 + 1 == T::kWc) ? 0 : (j0 + 1);
       int j2 = (j1 + 1 == T::kWc) ? 0 : (j1 + 1);
-      uint32_t w0 = __shfl_sync(half_mask, w_cur, j0, 16);
-      uint32_t w1 = __shfl_sync(half_mask, w_cur, j1, 16);
-      uint32_t w2 = __shfl_sync(half_mask, w_cur, j2, 16);
+      uint32_t w0 = tile_w[j0];
+      uint32_t w1 = tile_w[j1];
+      uint32_t w2 = tile_w[j2];
       st[0] = __funnelshift_l(w1, w0, off0);
       int bo1 = off0 + T::kKSc;
       uint32_t hi1 = (bo1 < 32) ? w0 : w1;
@@ -542,25 +544,24 @@ __device__ __forceinline__ void decode_tile_row_shfl(
     // V == 4: 4 steps per row (`4*r + 0..3`), phase ph == j == 0..3.
     uint32_t st[4];
     if constexpr (T::kKSc == 8 && T::kL == 32) {
-      // FQ2, FQ3, FQ4, FQ5, FQ6 (kWc = 16): 1 LDS.32 + 1 SHFL + 3 immediate SHF.L!
+      // FQ2, FQ3, FQ4, FQ5, FQ6 (kWc = 16): 2 direct LDS.32 + 3 immediate SHF.L (0 SHFL).
       uint32_t w_cur = tile_w[r];
-      uint32_t w_prev = __shfl_sync(half_mask, w_cur, (r - 1) & 15, 16);
+      uint32_t w_prev = tile_w[(r - 1) & 15];
       st[0] = __funnelshift_l(w_cur, w_prev, 8);
       st[1] = __funnelshift_l(w_cur, w_prev, 16);
       st[2] = __funnelshift_l(w_cur, w_prev, 24);
       st[3] = w_cur;
     } else if constexpr (T::kWc <= 16) {
-      // FQ1P75 (kWc=14, kKSc=7, kL=32), FQ3P5 & FQ5P5 (kWc=12, kKSc=6, kL=24): 1 LDS.32 + 3 SHFL.
-      uint32_t w_cur = (r < T::kWc) ? tile_w[r] : 0u;
+      // FQ1P75 (kWc=14, kKSc=7, kL=32), FQ3P5 & FQ5P5 (kWc=12, kKSc=6, kL=24): 3 direct LDS.32 (0 SHFL).
       int s0_0 = (4 * r + 1) * T::kKSc - T::kL;
       if (s0_0 < 0) s0_0 += T::kCoarseBits;
       int j0 = s0_0 >> 5;
       int off0 = s0_0 & 31;
       int j1 = (j0 + 1 == T::kWc) ? 0 : (j0 + 1);
       int j2 = (j1 + 1 == T::kWc) ? 0 : (j1 + 1);
-      uint32_t w0 = __shfl_sync(half_mask, w_cur, j0, 16);
-      uint32_t w1 = __shfl_sync(half_mask, w_cur, j1, 16);
-      uint32_t w2 = __shfl_sync(half_mask, w_cur, j2, 16);
+      uint32_t w0 = tile_w[j0];
+      uint32_t w1 = tile_w[j1];
+      uint32_t w2 = tile_w[j2];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         int bo = off0 + j * T::kKSc;
@@ -573,30 +574,24 @@ __device__ __forceinline__ void decode_tile_row_shfl(
         st[j] = win;
       }
     } else {
-      // FQ2P5 & FQ4P5 (kWc = 20, kKSc = 10, kL = 32): 2 LDS.32 + unconditional SHFL pairs (ITS-safe!).
-      uint32_t w_lo = tile_w[r];
-      uint32_t w_hi = (r < (T::kWc - 16)) ? tile_w[16 + r] : 0u;
-      int s0_0 = (4 * r + 1) * T::kKSc - T::kL;
-      if (s0_0 < 0) s0_0 += T::kCoarseBits;
-      int j0 = s0_0 >> 5;
-      int off0 = s0_0 & 31;
-      int j1 = (j0 + 1 == T::kWc) ? 0 : (j0 + 1);
-      int j2 = (j1 + 1 == T::kWc) ? 0 : (j1 + 1);
-      auto fetch20 = [&](int idx) -> uint32_t {
-        uint32_t lv = __shfl_sync(half_mask, w_lo, idx & 15, 16);
-        uint32_t hv = __shfl_sync(half_mask, w_hi, idx & 3, 16);
-        return (idx < 16) ? lv : hv;
-      };
-      uint32_t w0 = fetch20(j0);
-      uint32_t w1 = fetch20(j1);
-      uint32_t w2 = fetch20(j2);
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        int bo = off0 + j * T::kKSc;
-        uint32_t hi = (bo < 32) ? w0 : w1;
-        uint32_t lo = (bo < 32) ? w1 : w2;
-        st[j] = __funnelshift_l(lo, hi, bo & 31);
-      }
+      // FQ2P5 & FQ4P5 (kWc=20, kKSc=10, kL=32): 3 direct LDS.32 + 62-bit period-4 window (0 SHFL, 0 BRA.DIV).
+      static_assert(T::kWc == 20 && T::kKSc == 10 && T::kL == 32,
+                    "kWc > 16 fast decoder assumes kWc=20, kKSc=10, kL=32");
+      int q = r & 3;
+      int idx_a = r + (r >> 2);  // 0..18
+      int j0 = (q == 3) ? idx_a : ((r == 0) ? 19 : (idx_a - 1));
+      int j1 = (q == 3) ? (idx_a + 1) : idx_a;
+      int j2 = idx_a + 1;
+      uint32_t w0 = tile_w[j0];
+      uint32_t w1 = tile_w[j1];
+      uint32_t w2 = tile_w[j2];
+      int off0 = (8 * q + 10) & 31;  // {10, 18, 26, 2}
+      uint32_t hi64 = __funnelshift_l(w1, w0, off0);
+      uint32_t lo64 = __funnelshift_l(w2, w1, off0);
+      st[0] = hi64;
+      st[1] = __funnelshift_l(lo64, hi64, 10);
+      st[2] = __funnelshift_l(lo64, hi64, 20);
+      st[3] = __funnelshift_l(lo64, hi64, 30);
     }
 
     // Row-hoisted pre-scaled fine extraction (eliminates redundant LDS and shifts).

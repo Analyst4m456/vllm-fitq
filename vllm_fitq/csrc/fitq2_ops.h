@@ -42,6 +42,32 @@ torch::Tensor moe_inv_rot_out(
     int64_t rot_out,
     c10::ScalarType out_dtype);
 
+// Fused Stage 4 (MoE w2) + topk_weights multiply + FP32-accumulated combine -> [M, D].
+// Eliminates intermediate [M*top_k, D] BF16 roundtrip and 3 separate epilogue launches.
+torch::Tensor moe_inv_rot_out_combine(
+    const torch::Tensor& y_rot,
+    const torch::Tensor& out_signs,
+    const torch::Tensor& expert_per_row,
+    const torch::Tensor& topk_weights,
+    int64_t num_tokens,
+    int64_t top_k,
+    int64_t rot_out,
+    c10::ScalarType out_dtype);
+
+// Fused mid-MoE transition: w13 inv_rot_out(128) + SiLU-and-mul (optional clamp) + w2 rot_a8_quant(128).
+// Eliminates [M*top_k, 2*I] and [M*top_k, I] intermediate global memory roundtrips.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+moe_inv_rot_silu_rot_a8(
+    const torch::Tensor& w13_rot,
+    const torch::Tensor& w13_out_signs,
+    const torch::Tensor& w2_sign_in,
+    const torch::Tensor& expert_per_row,
+    bool w2_shared_sign,
+    int64_t rot_out,
+    int64_t rot_in,
+    int64_t a8_block_size,
+    double clamp_limit);
+
 // Stage 2+3 Regime A (decode, small M): dp4a GEMV over input-major [K/16, N/16, W] tiles.
 // Output is FP32 [M, N] (when rot_out > 1) or out_dtype [M, N] (when rot_out == 1).
 torch::Tensor packed_gemv(

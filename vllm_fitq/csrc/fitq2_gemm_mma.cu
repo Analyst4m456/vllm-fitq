@@ -191,7 +191,7 @@ template <int CodeId, int kBM, int kBN>
 struct alignas(128) FitqMmaSmemV3 {
   using T = FitqCodeTraits<CodeId>;
   static constexpr int kNumWarps = MmaTileConfigV3<kBM, kBN>::kNumWarps;
-  static constexpr int kWPad = (T::kW <= 16) ? 16 : ((T::kW <= 32) ? 32 : 48);
+  static constexpr int kWPad = (T::kW <= 16) ? 16 : ((T::kW + 3) & ~3);
   union {
     struct {
       uint4 A[3][kBM][4];

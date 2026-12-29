@@ -721,7 +721,22 @@ def test_p1_plain8_mma_and_a16_all_m_and_odd_n(N: int, K: int, a8_blk: int, out_
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("K,M", [(7168, 1), (7168, 32), (7168, 128), (16384, 1), (16384, 4)])
+@pytest.mark.parametrize(
+    "K,M",
+    [
+        (1152, 1),
+        (1152, 9),
+        (1152, 64),
+        (5120, 1),
+        (5120, 8),
+        (5120, 64),
+        (7168, 1),
+        (7168, 32),
+        (7168, 128),
+        (16384, 1),
+        (16384, 4),
+    ],
+)
 def test_p1_hadamard_fused_and_wide_k_neumaier_stok(K: int, M: int):
     """Verify both fused S_tok (K<=8192) and multi-warp + compute_s_tok (K=16384) match FP64 S_tok."""
     device = torch.device("cuda")
@@ -860,3 +875,392 @@ def test_moe_mixed_fused_bit_exact_and_cuda_graph(codes: tuple[str, ...], shape_
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(g_out, out_ref)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("in_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("w_dtype", [torch.float32, torch.bfloat16])
+def test_moe_inv_rot_out_combine_parity_and_ep(
+    in_dtype: torch.dtype, out_dtype: torch.dtype, w_dtype: torch.dtype
+):
+    """Verify fused w2 inv_rot_out(128) + topk_weights + combine matches unfused ref for FP32/BF16, EP, top_k=1 & CUDA Graph."""
+    device = torch.device("cuda")
+    E, M, top_k, D = 10, 17, 6, 5120  # num_blocks = 40 (non-power-of-2)
+    g = torch.Generator(device="cpu").manual_seed(3100 + D)
+
+    y_rot = torch.randn((M * top_k, D), generator=g, dtype=torch.float32).to(device=device, dtype=in_dtype)
+    out_signs = torch.randint(-(1 << 31), (1 << 31) - 1, (E, D // 32), generator=g, dtype=torch.int32).to(device)
+    exp = torch.randint(0, E, (M, top_k), generator=g, dtype=torch.int32)
+    # Inject EP non-local & out-of-range slots across all 2-stage prefetch positions + NaN garbage in y_rot.
+    exp[0, :] = -1            # all slots non-local
+    exp[3, 2] = -1            # middle slot non-local
+    exp[7, 0] = -1            # first slot non-local
+    exp[9, top_k - 1] = -1    # last slot non-local
+    exp[11, 1:] = -1          # single valid slot at k=0
+    exp[12, :-1] = -1         # single valid slot at k=top_k-1
+    exp[13, 0] = E            # out-of-range e >= E
+    exp_flat = exp.reshape(-1).to(device)
+    invalid = (exp_flat < 0) | (exp_flat >= E)
+    y_rot[invalid] = float("nan")
+
+    topk_w = torch.softmax(torch.randn((M, top_k), generator=g, dtype=torch.float32), dim=-1).to(device=device, dtype=w_dtype)
+
+    out_fused = ops.moe_inv_rot_out_combine(
+        y_rot, out_signs, exp_flat, topk_w.reshape(-1), M, top_k, 128, out_dtype
+    )
+
+    # Reference in FP32 accumulation
+    y_unrot = ops.moe_inv_rot_out(y_rot, out_signs, exp_flat, 128, torch.float32)
+    valid = (~invalid).unsqueeze(-1)
+    y_clean = torch.where(valid, y_unrot, torch.zeros_like(y_unrot))
+    ref = (y_clean.view(M, top_k, D) * topk_w.to(torch.float32).unsqueeze(-1)).sum(dim=1).to(out_dtype)
+
+    tol = 1e-4 if out_dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(out_fused, ref, rtol=tol, atol=tol)
+    assert torch.all(out_fused[0] == 0), "All-non-local token must be exact zero"
+    assert torch.isfinite(out_fused).all(), "NaN in non-local y_rot must never leak"
+
+    # Also verify top_k == 1 edge case (valid, e=-1, and e>=E)
+    M1 = 4
+    y_rot1 = torch.randn((M1, D), generator=g, dtype=torch.float32).to(device=device, dtype=in_dtype)
+    exp1 = torch.tensor([0, -1, 2, E], device=device, dtype=torch.int32)
+    invalid1 = (exp1 < 0) | (exp1 >= E)
+    y_rot1[invalid1] = float("nan")
+    w1 = torch.rand((M1,), generator=g, dtype=torch.float32).to(device=device, dtype=w_dtype)
+    out1 = ops.moe_inv_rot_out_combine(y_rot1, out_signs, exp1, w1, M1, 1, 128, out_dtype)
+    y_unrot1 = ops.moe_inv_rot_out(y_rot1, out_signs, exp1, 128, torch.float32)
+    ref1 = (torch.where((~invalid1).unsqueeze(-1), y_unrot1, torch.zeros_like(y_unrot1)) * w1.to(torch.float32).unsqueeze(-1)).to(out_dtype)
+    torch.testing.assert_close(out1, ref1, rtol=tol, atol=tol)
+    assert torch.all(out1[1] == 0) and torch.all(out1[3] == 0)
+    assert torch.isfinite(out1).all()
+
+    # CUDA Graph replay
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph):
+        g_out = ops.moe_inv_rot_out_combine(
+            y_rot, out_signs, exp_flat, topk_w.reshape(-1), M, top_k, 128, out_dtype
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(g_out, out_fused)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("in_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("I,M", [(1152, 9), (5120, 2)])
+@pytest.mark.parametrize("w2_shared", [False, True])
+@pytest.mark.parametrize("clamp_limit", [0.0, 7.0])
+def test_moe_inv_rot_silu_rot_a8_parity_and_ep(
+    in_dtype: torch.dtype, I: int, M: int, w2_shared: bool, clamp_limit: float
+):
+    """Verify fused w13 inv_rot(128) + SiLU(+clamp) + w2 rot_a8(128) + S_tok for FP32/BF16, non-pow2 I=1152/5120 & EP."""
+    device = torch.device("cuda")
+    E, top_k = 8, 6
+    R = M * top_k  # 54 (>16) for I=1152 (9 blocks); 12 (<=16) for I=5120 (40 blocks -> 10 warps)
+    g = torch.Generator(device="cpu").manual_seed(3200 + I + int(w2_shared) * 10 + int(clamp_limit))
+
+    w13_rot = (2.5 * torch.randn((R, 2 * I), generator=g, dtype=torch.float32)).to(device=device, dtype=in_dtype)
+    w13_signs = torch.randint(-(1 << 31), (1 << 31) - 1, (E, (2 * I) // 32), generator=g, dtype=torch.int32).to(device)
+    if w2_shared:
+        w2_signs = torch.randint(-(1 << 31), (1 << 31) - 1, (I // 32,), generator=g, dtype=torch.int32).to(device)
+    else:
+        w2_signs = torch.randint(-(1 << 31), (1 << 31) - 1, (E, I // 32), generator=g, dtype=torch.int32).to(device)
+
+    exp = torch.randint(0, E, (R,), generator=g, dtype=torch.int32)
+    exp[0] = -1
+    exp[1] = E
+    exp[2] = 0  # guaranteed valid row for extreme negative/positive gate test (|g| > 88 post-FWHT)
+    exp[min(11, R - 1)] = -1
+    exp = exp.to(device)
+    invalid = (exp < 0) | (exp >= E)
+    w13_rot[2, :I] -= 20.0
+    w13_rot[invalid] = float("nan")
+
+    a_f, sc_f, st_f, bs_f = ops.moe_inv_rot_silu_rot_a8(
+        w13_rot, w13_signs, w2_signs, exp, w2_shared, 128, 128, 128, clamp_limit
+    )
+
+    # Exact FP32 unfused reference
+    w13_unrot = ops.moe_inv_rot_out(w13_rot, w13_signs, exp, 128, torch.float32)
+    gate = w13_unrot[:, :I]
+    up = w13_unrot[:, I:]
+    if clamp_limit > 0.0:
+        gate = torch.clamp(gate, max=clamp_limit)
+        up = torch.clamp(up, min=-clamp_limit, max=clamp_limit)
+    act = torch.nn.functional.silu(gate) * up
+    if w2_shared:
+        a_r, sc_r, st_r, bs_r = ops.rot_a8_quant(act, w2_signs, 128, 128)
+        a_r[invalid] = 0
+        sc_r[invalid] = 0.0
+        st_r[invalid] = 0.0
+        bs_r[invalid] = 0
+    else:
+        a_r, sc_r, st_r, bs_r = ops.moe_rot_a8_quant(act, w2_signs, exp, 128, 128)
+
+    assert torch.isfinite(sc_f).all() and torch.isfinite(st_f).all()
+    torch.testing.assert_close(sc_f, sc_r, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(st_f, st_r, rtol=1e-4, atol=1e-4)
+    # INT8 values match within <=1 LSB on half-way rounding boundaries (<=0.1% elements).
+    diff = (a_f.to(torch.int32) - a_r.to(torch.int32)).abs()
+    assert int(diff.max().item()) <= 1
+    assert float((diff > 0).float().mean().item()) < 1e-3
+    assert torch.all(a_f[invalid] == 0) and torch.all(sc_f[invalid] == 0) and torch.all(st_f[invalid] == 0)
+
+    # Verify S_tok matches FP64 exact sum of scale * block_sum
+    st_fp64 = (sc_f.to(torch.float64) * bs_f.to(torch.float64)).sum(dim=1).to(torch.float32)
+    torch.testing.assert_close(st_f, st_fp64, rtol=1e-6, atol=1e-5)
+
+    # CUDA Graph replay
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph):
+        ga, gsc, gst, gbs = ops.moe_inv_rot_silu_rot_a8(
+            w13_rot, w13_signs, w2_signs, exp, w2_shared, 128, 128, 128, clamp_limit
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(ga, a_f) and torch.equal(gsc, sc_f) and torch.equal(gst, st_f) and torch.equal(gbs, bs_f)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "codes",
+    [
+        ("fq2", "fq3", "fq3p5"),         # BAND_CORE4
+        ("fq2", "fq2p5", "fq3", "fq3p5"),  # BAND_MID8
+        ("fq4", "fq5", "fq5p5", "fq6"),  # BAND_HIGH5 (includes FQ5P5 special occupancy bound)
+    ],
+)
+@pytest.mark.parametrize("N,K,a8_blk", [(304, 512, 128), (1152, 2048, 128), (256, 512, 64)])
+def test_moe_mma16x128_uniform_and_mixed_parity(codes: tuple[str, ...], N: int, K: int, a8_blk: int):
+    """Verify block_size=16 (mma16x128) matches block_size=4 GEMV reference for uniform, mixed, and CUDA Graph."""
+    device = torch.device("cuda")
+    E, M, top_k = 10, 24, 4
+    g = torch.Generator(device="cpu").manual_seed(3300 + N + K + len(codes) + CODE_SPECS[codes[0]].code_id)
+
+    expert_kinds = [codes[e % len(codes)] for e in range(E)]
+    s_row = (0.03 + 0.07 * torch.rand((E, N), generator=g, dtype=torch.float32)).to(device)
+    x = torch.randn((M, K), generator=g, dtype=torch.bfloat16).to(device)
+    sign_in = torch.randint(-(1 << 31), (1 << 31) - 1, (K // 32,), generator=g, dtype=torch.int32).to(device)
+    a_i8, scale, s_tok, _ = ops.rot_a8_quant(x, sign_in, rot_in=128, a8_block_size=a8_blk)
+
+    topk_ids = torch.randint(0, E, (M, top_k), generator=g, dtype=torch.int32)
+    topk_weights = torch.softmax(torch.randn((M, top_k), generator=g), dim=-1).to(device)
+    sids_16, eids_16, ntp_16 = _build_aligned_moe_blocks(topk_ids, E, 16, device)
+    sids_4, eids_4, ntp_4 = _build_aligned_moe_blocks(topk_ids, E, 4, device)
+
+    stream_parts, stream_offsets, code_ids = [], [], []
+    off = 0
+    for kind in expert_kinds:
+        sp = CODE_SPECS[kind]
+        st = torch.randint(
+            -(1 << 31), (1 << 31) - 1, (K // 16, N // 16, sp.W), generator=g, dtype=torch.int32
+        ).to(device)
+        stream_parts.append(st.reshape(-1))
+        stream_offsets.append(off)
+        off += st.numel()
+        code_ids.append(sp.code_id)
+
+    streams_flat = torch.cat(stream_parts, dim=0)
+    t_off = torch.tensor(stream_offsets, device=device, dtype=torch.int64)
+    t_cid = torch.tensor(code_ids, device=device, dtype=torch.int32)
+
+    code_mask = 0
+    code_units = [1.0] * 15
+    for cname in codes:
+        sp = CODE_SPECS[cname]
+        code_mask |= 1 << sp.code_id
+        code_units[sp.code_id] = float(
+            torch.tensor([sp.default_unit_hex], dtype=torch.int32).view(torch.float32).item()
+        )
+
+    out_ref = torch.empty((M * top_k, N), device=device, dtype=torch.float32)
+    ops.moe_packed_gemm_mixed_fused_into(
+        out_ref, a_i8, scale, s_tok, streams_flat, t_off, t_cid, s_row,
+        sids_4, eids_4, ntp_4, topk_weights.view(-1),
+        M, top_k, top_k, 4, code_mask, code_units, a8_blk,
+    )
+
+    out_mma16 = torch.empty_like(out_ref)
+    ops.moe_packed_gemm_mixed_fused_into(
+        out_mma16, a_i8, scale, s_tok, streams_flat, t_off, t_cid, s_row,
+        sids_16, eids_16, ntp_16, topk_weights.view(-1),
+        M, top_k, top_k, 16, code_mask, code_units, a8_blk,
+    )
+    torch.testing.assert_close(out_mma16, out_ref, rtol=1e-4, atol=1e-4)
+
+    # Also test uniform moe_packed_gemm with block_size=16 and a_row_div=1 (w2 pattern)
+    sp0 = CODE_SPECS[codes[0]]
+    st_u = torch.randint(
+        -(1 << 31), (1 << 31) - 1, (E, K // 16, N // 16, sp0.W), generator=g, dtype=torch.int32
+    ).to(device)
+    x_slot = torch.randn((M * top_k, K), generator=g, dtype=torch.bfloat16).to(device)
+    a_s, sc_s, st_s, _ = ops.rot_a8_quant(x_slot, sign_in, rot_in=128, a8_block_size=a8_blk)
+    u0 = code_units[sp0.code_id]
+    out_u4 = ops.moe_packed_gemm(
+        a_s, sc_s, st_s, st_u, s_row, sids_4, eids_4, ntp_4, None,
+        M, top_k, 1, 4, sp0.code_id, u0, a8_blk, torch.float32,
+    )
+    out_u16 = ops.moe_packed_gemm(
+        a_s, sc_s, st_s, st_u, s_row, sids_16, eids_16, ntp_16, None,
+        M, top_k, 1, 16, sp0.code_id, u0, a8_blk, torch.float32,
+    )
+    torch.testing.assert_close(out_u16, out_u4, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "codes",
+    [
+        ("fq2p5", "fq3"),           # BAND_MID2
+        ("fq2p5", "fq3", "fq3p5"),  # BAND_MID3
+    ],
+)
+@pytest.mark.parametrize("block_size", [4, 16, 64])
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("N", [192, 320])
+def test_moe_mixed_fused_mid2_mid3_bf16_nonpow2_and_cuda_graph(
+    codes: tuple[str, ...], block_size: int, out_dtype: torch.dtype, N: int
+):
+    """Verify BAND_MID2/BAND_MID3 fused M2 MoE across block_size={4,16,64}, BF16/FP32, N%128!=0, K=1152 (num_kb=9) & CUDA Graph."""
+    device = torch.device("cuda")
+    E, top_k, K = 8, 4, 1152  # num_kb = 9 (non-multiple of 2048, non-pow2)
+    M = {4: 3, 16: 10, 64: 20}[block_size]
+    g = torch.Generator(device="cpu").manual_seed(
+        3400 + N + block_size * 17 + len(codes) * 101 + (1 if out_dtype == torch.bfloat16 else 0)
+    )
+
+    expert_kinds = [codes[e % len(codes)] for e in range(E - 1)] + ["plain8"]
+    s_row = (0.03 + 0.07 * torch.rand((E, N), generator=g, dtype=torch.float32)).to(device)
+    x = torch.randn((M, K), generator=g, dtype=torch.bfloat16).to(device)
+    sign_in = torch.randint(-(1 << 31), (1 << 31) - 1, (K // 32,), generator=g, dtype=torch.int32).to(device)
+    a_i8, scale, s_tok, _ = ops.rot_a8_quant(x, sign_in, rot_in=128, a8_block_size=128)
+
+    topk_ids = torch.randint(0, E, (M, top_k), generator=g, dtype=torch.int32)
+    # Guarantee every packed code in the band + plain8 expert is exercised.
+    for i in range(min(top_k, len(codes))):
+        topk_ids[0, i] = i
+    topk_ids[0, top_k - 1] = E - 1
+    topk_weights = torch.softmax(torch.randn((M, top_k), generator=g), dim=-1).to(device)
+    sorted_token_ids, expert_ids, ntp = _build_aligned_moe_blocks(topk_ids, E, block_size, device)
+
+    per_exp_streams: dict[int, torch.Tensor] = {}
+    per_exp_q: dict[int, torch.Tensor] = {}
+    stream_parts: list[torch.Tensor] = []
+    q_parts: list[torch.Tensor] = []
+    stream_offsets: list[int] = []
+    q_offsets: list[int] = []
+    code_ids: list[int] = []
+    s_off = 0
+    q_off = 0
+    for e, kind in enumerate(expert_kinds):
+        if kind == "plain8":
+            q = torch.randint(0, 256, (N, K), generator=g, dtype=torch.uint8).to(device)
+            per_exp_q[e] = q
+            q_parts.append(q.reshape(-1))
+            q_offsets.append(q_off)
+            q_off += q.numel()
+            stream_offsets.append(0)
+            code_ids.append(-1)
+        else:
+            sp = CODE_SPECS[kind]
+            st = torch.randint(
+                -(1 << 31), (1 << 31) - 1, (K // 16, N // 16, sp.W), generator=g, dtype=torch.int32
+            ).to(device)
+            per_exp_streams[e] = st
+            stream_parts.append(st.reshape(-1))
+            stream_offsets.append(s_off)
+            s_off += st.numel()
+            q_offsets.append(0)
+            code_ids.append(sp.code_id)
+
+    streams_flat = torch.cat(stream_parts, dim=0)
+    q_flat = torch.cat(q_parts, dim=0)
+    t_s_off = torch.tensor(stream_offsets, device=device, dtype=torch.int64)
+    t_q_off = torch.tensor(q_offsets, device=device, dtype=torch.int64)
+    t_cids = torch.tensor(code_ids, device=device, dtype=torch.int32)
+
+    code_mask = 0
+    code_units = [1.0] * 15
+    for cname in codes:
+        sp = CODE_SPECS[cname]
+        code_mask |= 1 << sp.code_id
+        code_units[sp.code_id] = float(
+            torch.tensor([sp.default_unit_hex], dtype=torch.int32).view(torch.float32).item()
+        )
+
+    # Independent dense FP32 ground-truth reference per expert (weighted and unweighted).
+    out_nw_ref_f32 = torch.empty((M * top_k, N), device=device, dtype=torch.float32)
+    out_ref_f32 = torch.empty((M * top_k, N), device=device, dtype=torch.float32)
+    flat_ids = topk_ids.reshape(-1)
+    flat_w = topk_weights.reshape(-1)
+    for e, kind in enumerate(expert_kinds):
+        slots = (flat_ids == e).nonzero(as_tuple=False).reshape(-1)
+        if slots.numel() == 0:
+            continue
+        tok_idx = (slots // top_k).to(device)
+        if kind == "plain8":
+            y_e = ops.plain8_a8_matmul(
+                a_i8[tok_idx], scale[tok_idx], per_exp_q[e], s_row[e], 128, torch.float32
+            )
+        else:
+            sp = CODE_SPECS[kind]
+            y_e = ops.packed_matmul(
+                a_i8[tok_idx], scale[tok_idx], s_tok[tok_idx],
+                per_exp_streams[e], s_row[e], sp.code_id, code_units[sp.code_id],
+                128, torch.float32, regime="gemv",
+            )
+        slots_dev = slots.to(device)
+        out_nw_ref_f32[slots_dev] = y_e
+        out_ref_f32[slots_dev] = y_e * flat_w[slots_dev].unsqueeze(-1)
+
+    tol = 1e-4 if out_dtype == torch.float32 else 2e-2
+
+    # 1. Weighted path (topk_weights != None, a_row_div = top_k)
+    out_fused = torch.zeros((M * top_k, N), device=device, dtype=out_dtype)
+    ops.moe_packed_gemm_mixed_fused_into(
+        out_fused, a_i8, scale, s_tok, streams_flat, t_s_off, t_cids, s_row,
+        sorted_token_ids, expert_ids, ntp, topk_weights.view(-1),
+        M, top_k, top_k, block_size, code_mask, code_units, 128,
+    )
+    ops.moe_plain8_gemm_into(
+        out_fused, a_i8, scale, q_flat, t_q_off, t_cids, s_row,
+        sorted_token_ids, expert_ids, ntp, topk_weights.view(-1),
+        M, top_k, top_k, block_size, 128,
+    )
+    torch.testing.assert_close(out_fused, out_ref_f32.to(out_dtype), rtol=tol, atol=tol)
+
+    # 2. Unweighted path (topk_weights = None, w13/w2 BF16 rot_out=128 intermediate pattern)
+    out_nw_fused = torch.zeros((M * top_k, N), device=device, dtype=out_dtype)
+    ops.moe_packed_gemm_mixed_fused_into(
+        out_nw_fused, a_i8, scale, s_tok, streams_flat, t_s_off, t_cids, s_row,
+        sorted_token_ids, expert_ids, ntp, None,
+        M, top_k, top_k, block_size, code_mask, code_units, 128,
+    )
+    ops.moe_plain8_gemm_into(
+        out_nw_fused, a_i8, scale, q_flat, t_q_off, t_cids, s_row,
+        sorted_token_ids, expert_ids, ntp, None,
+        M, top_k, top_k, block_size, 128,
+    )
+    torch.testing.assert_close(out_nw_fused, out_nw_ref_f32.to(out_dtype), rtol=tol, atol=tol)
+
+    # 3. CUDA Graph capture & replay on fused op + plain8
+    g_out = torch.zeros_like(out_fused)
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph):
+        ops.moe_packed_gemm_mixed_fused_into(
+            g_out, a_i8, scale, s_tok, streams_flat, t_s_off, t_cids, s_row,
+            sorted_token_ids, expert_ids, ntp, topk_weights.view(-1),
+            M, top_k, top_k, block_size, code_mask, code_units, 128,
+        )
+        ops.moe_plain8_gemm_into(
+            g_out, a_i8, scale, q_flat, t_q_off, t_cids, s_row,
+            sorted_token_ids, expert_ids, ntp, topk_weights.view(-1),
+            M, top_k, top_k, block_size, 128,
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(g_out, out_fused)

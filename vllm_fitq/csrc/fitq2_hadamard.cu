@@ -54,32 +54,73 @@ __device__ __forceinline__ void store_from_fp32(__nv_bfloat16* p, int64_t idx, f
   p[idx] = __float2bfloat16_rn(v);
 }
 
+// Vectorized 4-element contiguous raw loads and FP32 unpacking.
+template <typename T>
+struct RawVec4;
+
+template <>
+struct RawVec4<float> {
+  float4 data;
+};
+
+template <>
+struct RawVec4<__nv_bfloat16> {
+  uint2 data;
+};
+
+__device__ __forceinline__ RawVec4<float> load4_raw(
+    const float* __restrict__ base, bool aligned) {
+  RawVec4<float> r;
+  if (aligned) {
+    r.data = *reinterpret_cast<const float4*>(base);
+  } else {
+    r.data = make_float4(base[0], base[1], base[2], base[3]);
+  }
+  return r;
+}
+
+__device__ __forceinline__ RawVec4<__nv_bfloat16> load4_raw(
+    const __nv_bfloat16* __restrict__ base, bool aligned) {
+  RawVec4<__nv_bfloat16> r;
+  if (aligned) {
+    r.data = *reinterpret_cast<const uint2*>(base);
+  } else {
+    const uint16_t* p = reinterpret_cast<const uint16_t*>(base);
+    r.data.x = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 16);
+    r.data.y = static_cast<uint32_t>(p[2]) | (static_cast<uint32_t>(p[3]) << 16);
+  }
+  return r;
+}
+
+__device__ __forceinline__ void unpack4_as_fp32(
+    const RawVec4<float>& r, float& v0, float& v1, float& v2, float& v3) {
+  v0 = r.data.x;
+  v1 = r.data.y;
+  v2 = r.data.z;
+  v3 = r.data.w;
+}
+
+__device__ __forceinline__ void unpack4_as_fp32(
+    const RawVec4<__nv_bfloat16>& r, float& v0, float& v1, float& v2, float& v3) {
+  __nv_bfloat162 b01 = *reinterpret_cast<const __nv_bfloat162*>(&r.data.x);
+  __nv_bfloat162 b23 = *reinterpret_cast<const __nv_bfloat162*>(&r.data.y);
+  float2 f01 = __bfloat1622float2(b01);
+  float2 f23 = __bfloat1622float2(b23);
+  v0 = f01.x;
+  v1 = f01.y;
+  v2 = f23.x;
+  v3 = f23.y;
+}
+
 // Vectorized 4-element contiguous loads into 4 FP32 registers.
 __device__ __forceinline__ void load4_as_fp32(
     const float* __restrict__ base, float& v0, float& v1, float& v2, float& v3, bool aligned) {
-  if (aligned) {
-    float4 f = *reinterpret_cast<const float4*>(base);
-    v0 = f.x; v1 = f.y; v2 = f.z; v3 = f.w;
-  } else {
-    v0 = base[0]; v1 = base[1]; v2 = base[2]; v3 = base[3];
-  }
+  unpack4_as_fp32(load4_raw(base, aligned), v0, v1, v2, v3);
 }
 
 __device__ __forceinline__ void load4_as_fp32(
     const __nv_bfloat16* __restrict__ base, float& v0, float& v1, float& v2, float& v3, bool aligned) {
-  if (aligned) {
-    uint2 u = *reinterpret_cast<const uint2*>(base);
-    __nv_bfloat162 b01 = *reinterpret_cast<const __nv_bfloat162*>(&u.x);
-    __nv_bfloat162 b23 = *reinterpret_cast<const __nv_bfloat162*>(&u.y);
-    float2 f01 = __bfloat1622float2(b01);
-    float2 f23 = __bfloat1622float2(b23);
-    v0 = f01.x; v1 = f01.y; v2 = f23.x; v3 = f23.y;
-  } else {
-    v0 = __bfloat162float(base[0]);
-    v1 = __bfloat162float(base[1]);
-    v2 = __bfloat162float(base[2]);
-    v3 = __bfloat162float(base[3]);
-  }
+  unpack4_as_fp32(load4_raw(base, aligned), v0, v1, v2, v3);
 }
 
 __device__ __forceinline__ void load4_as_fp32(
@@ -520,7 +561,7 @@ __global__ void compute_s_tok_kernel(
 
 // Fused single-kernel Stage 1 (rot128 + a8_128 + deterministic S_tok) per token row `m = blockIdx.x`.
 // Eliminates the second kernel launch and global readback of scale/block_sum.
-// Grid: (M), Block: (num_warps * 32) where num_warps in {1, 2, 4, 8, 16}.
+// Grid: (M), Block: (num_warps * 32) where num_warps in 1..32.
 template <typename InT>
 __global__ void rot128_a8_128_fused_stok_kernel(
     const InT* __restrict__ x,
@@ -832,10 +873,18 @@ rot_a8_quant_impl(
 
     if (use_fused) {
       int max_warps = (M <= 4) ? 32 : ((M < sm_count / 2) ? 16 : 8);
-      int num_warps = 1;
-      while ((num_warps << 1) <= num_blocks_k && num_warps < max_warps) {
-        num_warps <<= 1;
+      int cap_warps = static_cast<int>(std::min<int64_t>(num_blocks_k, max_warps));
+      int num_warps = 0;
+      for (int w = cap_warps; w >= 4; --w) {
+        if ((num_blocks_k % w) == 0) {
+          num_warps = w;
+          break;
+        }
       }
+      if (num_warps == 0) {
+        num_warps = cap_warps;
+      }
+      if (num_warps < 1) num_warps = 1;
       dim3 grid(static_cast<unsigned int>(M));
       dim3 block(static_cast<unsigned int>(num_warps * 32));
 
@@ -1076,6 +1125,430 @@ torch::Tensor moe_inv_rot_out(
       rot_out,
       stream);
   return y_out;
+}
+
+namespace {
+
+// Fused w2 Stage 4 inverse rotation (rot_out == 128) + topk_weights + FP32-accumulated combine.
+// Grid: (M, ceil(num_blocks / num_warps)); each warp owns one 128-element D-block across top_k slots.
+template <typename InT, typename OutT, typename WeightT>
+__global__ void moe_inv_rot128_combine_kernel(
+    const InT* __restrict__ y_rot,
+    const uint32_t* __restrict__ out_signs,
+    const int32_t* __restrict__ expert_per_row,
+    const WeightT* __restrict__ topk_weights,
+    int64_t signs_stride_u32,
+    int num_experts,
+    OutT* __restrict__ out,
+    int64_t D,
+    int top_k,
+    int num_blocks,
+    float inv_sqrt_128) {
+  int m = blockIdx.x;
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int num_warps = blockDim.x >> 5;
+  int b = static_cast<int>(blockIdx.y) * num_warps + warp_id;
+  if (b >= num_blocks) return;
+
+  bool in_aligned = is_vec4_aligned(y_rot);
+  bool out_aligned = is_vec4_aligned(out);
+  int64_t col_off = (static_cast<int64_t>(b) << 7) + (lane << 2);
+  int64_t sign_word_off = (static_cast<int64_t>(b) << 2) + (lane >> 3);
+  int sign_shift = (lane & 7) << 2;
+
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  int64_t row_base = static_cast<int64_t>(m) * top_k;
+
+  auto find_next_valid = [&](int start_k, int& out_e) -> int {
+    for (int kk = start_k; kk < top_k; ++kk) {
+      int e = expert_per_row[row_base + kk];
+      if (e >= 0 && e < num_experts) {
+        out_e = e;
+        return kk;
+      }
+    }
+    return top_k;
+  };
+
+  int cur_e = -1;
+  int cur_k = find_next_valid(0, cur_e);
+  if (cur_k < top_k) {
+    // 2-stage software pipeline: overlap next valid slot's y_rot + out_signs loads
+    // with current slot's FWHT-128 butterfly and weighted accumulation.
+    int64_t cur_row = row_base + cur_k;
+    RawVec4<InT> cur_raw = load4_raw(y_rot + cur_row * D + col_off, in_aligned);
+    uint32_t cur_sw = out_signs[static_cast<int64_t>(cur_e) * signs_stride_u32 + sign_word_off];
+
+    while (true) {
+      int next_e = -1;
+      int next_k = find_next_valid(cur_k + 1, next_e);
+      RawVec4<InT> next_raw{};
+      uint32_t next_sw = 0u;
+      bool has_next = (next_k < top_k);
+      if (has_next) {
+        int64_t next_row = row_base + next_k;
+        next_raw = load4_raw(y_rot + next_row * D + col_off, in_aligned);
+        next_sw = out_signs[static_cast<int64_t>(next_e) * signs_stride_u32 + sign_word_off];
+      }
+
+      float v0, v1, v2, v3;
+      unpack4_as_fp32(cur_raw, v0, v1, v2, v3);
+      fwht128_contig4_warp(v0, v1, v2, v3, lane, inv_sqrt_128);
+
+      uint32_t s4 = cur_sw >> sign_shift;
+      v0 = (s4 & 1u) ? -v0 : v0;
+      v1 = (s4 & 2u) ? -v1 : v1;
+      v2 = (s4 & 4u) ? -v2 : v2;
+      v3 = (s4 & 8u) ? -v3 : v3;
+
+      float w = load_as_fp32(topk_weights, row_base + cur_k);
+      acc0 = fmaf(v0, w, acc0);
+      acc1 = fmaf(v1, w, acc1);
+      acc2 = fmaf(v2, w, acc2);
+      acc3 = fmaf(v3, w, acc3);
+
+      if (!has_next) break;
+      cur_k = next_k;
+      cur_raw = next_raw;
+      cur_sw = next_sw;
+    }
+  }
+
+  store4_from_fp32(out + static_cast<int64_t>(m) * D + col_off, acc0, acc1, acc2, acc3, out_aligned);
+}
+
+// Fused mid-MoE transition: w13 inv_rot_out(128) + SiLU-and-mul (+ optional clamp) + w2 rot_a8_quant(128) + S_tok.
+// Grid: (R,) where R = M * top_k; Block: (num_warps * 32), each warp processes block(s) of 128 elements.
+template <typename InT>
+__global__ void moe_inv_rot128_silu_rot128_a8_kernel(
+    const InT* __restrict__ w13_rot,
+    const uint32_t* __restrict__ w13_out_signs,
+    const uint32_t* __restrict__ w2_sign_in,
+    const int32_t* __restrict__ expert_per_row,
+    int64_t w13_signs_stride_u32,
+    int64_t w2_signs_stride_u32,
+    int num_experts,
+    bool w2_shared_sign,
+    int8_t* __restrict__ a_i8,
+    float* __restrict__ scale_out,
+    int32_t* __restrict__ bsum_out,
+    float* __restrict__ s_tok_out,
+    int64_t I,
+    int num_blocks,
+    float inv_sqrt_128,
+    float clamp_limit) {
+  int row = blockIdx.x;
+  int tid = threadIdx.x;
+  int warp_id = tid >> 5;
+  int lane = tid & 31;
+  int num_warps = blockDim.x >> 5;
+
+  int8_t* a_row = a_i8 + static_cast<int64_t>(row) * I;
+  float* sc_row = scale_out + static_cast<int64_t>(row) * num_blocks;
+  int32_t* bs_row = bsum_out + static_cast<int64_t>(row) * num_blocks;
+
+  int e = expert_per_row[row];
+  if (e < 0 || e >= num_experts) {
+    for (int b = warp_id; b < num_blocks; b += num_warps) {
+      reinterpret_cast<uint32_t*>(a_row + (static_cast<int64_t>(b) << 7))[lane] = 0u;
+      if (lane == 0) {
+        sc_row[b] = 0.0f;
+        bs_row[b] = 0;
+      }
+    }
+    if (tid == 0) s_tok_out[row] = 0.0f;
+    return;
+  }
+
+  const InT* gate_row = w13_rot + static_cast<int64_t>(row) * (I << 1);
+  const InT* up_row = gate_row + I;
+  const uint32_t* w13_signs = w13_out_signs + static_cast<int64_t>(e) * w13_signs_stride_u32;
+  const uint32_t* w2_signs = w2_shared_sign
+                                 ? w2_sign_in
+                                 : (w2_sign_in + static_cast<int64_t>(e) * w2_signs_stride_u32);
+  bool in_aligned = is_vec4_aligned(w13_rot);
+
+  NeumaierSum warp_acc;
+  for (int b = warp_id; b < num_blocks; b += num_warps) {
+    int k_base = b << 7;
+    int col_off = k_base + (lane << 2);
+
+    float g0, g1, g2, g3;
+    load4_as_fp32(gate_row + col_off, g0, g1, g2, g3, in_aligned);
+    RawVec4<InT> u_raw = load4_raw(up_row + col_off, in_aligned);
+
+    fwht128_contig4_warp(g0, g1, g2, g3, lane, inv_sqrt_128);
+    apply_sign4_block128(w13_signs, b, lane, g0, g1, g2, g3);
+
+    float u0, u1, u2, u3;
+    unpack4_as_fp32(u_raw, u0, u1, u2, u3);
+    fwht128_contig4_warp(u0, u1, u2, u3, lane, inv_sqrt_128);
+    apply_sign4_block128(w13_signs, num_blocks + b, lane, u0, u1, u2, u3);
+
+    auto act_one = [clamp_limit](float g, float u) -> float {
+      if (clamp_limit > 0.0f) {
+        g = fminf(g, clamp_limit);
+        u = fminf(fmaxf(u, -clamp_limit), clamp_limit);
+      }
+      float silu_g = (g < -88.0f) ? 0.0f : (g / (1.0f + __expf(-g)));
+      return silu_g * u;
+    };
+
+    float v0 = act_one(g0, u0);
+    float v1 = act_one(g1, u1);
+    float v2 = act_one(g2, u2);
+    float v3 = act_one(g3, u3);
+
+    apply_sign4_block128(w2_signs, b, lane, v0, v1, v2, v3);
+    fwht128_contig4_warp(v0, v1, v2, v3, lane, inv_sqrt_128);
+
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    amax = fmaxf(amax, 1e-8f);
+    float s_inv = __fdiv_rn(127.0f, amax);
+
+    auto quant_one = [s_inv](float v) -> int {
+      int q = __float2int_rn(v * s_inv);
+      if (q < -127) q = -127;
+      if (q > 127) q = 127;
+      return q;
+    };
+    int q0 = quant_one(v0);
+    int q1 = quant_one(v1);
+    int q2 = quant_one(v2);
+    int q3 = quant_one(v3);
+
+    uint32_t packed =
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) << 8) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
+    reinterpret_cast<uint32_t*>(a_row + k_base)[lane] = packed;
+
+    int bsum = q0 + q1 + q2 + q3;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, off);
+    }
+    if (lane == 0) {
+      float sc = __fdiv_rn(amax, 127.0f);
+      sc_row[b] = sc;
+      bs_row[b] = bsum;
+      warp_acc.add_exact_prod(sc, bsum);
+    }
+  }
+
+  __shared__ float smem_s[32];
+  __shared__ float smem_c[32];
+  if (lane == 0) {
+    smem_s[warp_id] = warp_acc.sum;
+    smem_c[warp_id] = warp_acc.comp;
+  }
+  __syncthreads();
+
+  if (warp_id == 0) {
+    NeumaierSum total;
+    if (lane < num_warps) {
+      total.sum = smem_s[lane];
+      total.comp = smem_c[lane];
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float os = __shfl_down_sync(0xFFFFFFFFu, total.sum, off);
+      float oc = __shfl_down_sync(0xFFFFFFFFu, total.comp, off);
+      total.merge(os, oc);
+    }
+    if (lane == 0) {
+      s_tok_out[row] = total.value();
+    }
+  }
+}
+
+}  // namespace
+
+torch::Tensor moe_inv_rot_out_combine(
+    const torch::Tensor& y_rot,
+    const torch::Tensor& out_signs,
+    const torch::Tensor& expert_per_row,
+    const torch::Tensor& topk_weights,
+    int64_t num_tokens,
+    int64_t top_k,
+    int64_t rot_out,
+    c10::ScalarType out_dtype) {
+  TORCH_CHECK(y_rot.is_cuda() && out_signs.is_cuda() && expert_per_row.is_cuda() && topk_weights.is_cuda(),
+              "moe_inv_rot_out_combine: inputs must be CUDA");
+  TORCH_CHECK(rot_out == 128, "moe_inv_rot_out_combine: requires rot_out == 128, got ", rot_out);
+  TORCH_CHECK(y_rot.dim() == 2, "moe_inv_rot_out_combine: y_rot must be 2D [M*top_k, D]");
+  int64_t R = y_rot.size(0);
+  int64_t D = y_rot.size(1);
+  TORCH_CHECK(R == num_tokens * top_k, "moe_inv_rot_out_combine: R != num_tokens * top_k");
+  TORCH_CHECK((D % 128) == 0, "moe_inv_rot_out_combine: D=", D, " must be multiple of 128");
+
+  torch::Tensor y_in;
+  if (y_rot.scalar_type() == torch::kFloat32 || y_rot.scalar_type() == torch::kBFloat16) {
+    y_in = y_rot.contiguous();
+  } else {
+    y_in = y_rot.to(torch::kFloat32).contiguous();
+  }
+  auto signs_c = out_signs.contiguous();
+  auto exp_c = expert_per_row.to(torch::kInt32).contiguous();
+  auto tw_c = topk_weights.contiguous();
+  TORCH_CHECK(signs_c.dim() == 2 && signs_c.element_size() == 4,
+              "moe_inv_rot_out_combine: out_signs must be 2D u32/i32");
+  TORCH_CHECK(exp_c.numel() == R && tw_c.numel() == R,
+              "moe_inv_rot_out_combine: expert_per_row and topk_weights must have R=", R, " elements");
+
+  c10::cuda::CUDAGuard device_guard(y_in.device());
+  auto out = torch::empty({num_tokens, D}, y_in.options().dtype(out_dtype));
+  if (num_tokens == 0 || D == 0) return out;
+
+  int num_blocks = static_cast<int>(D / 128);
+  int num_warps = (num_tokens <= 4)
+                      ? 1
+                      : ((num_tokens <= 16 && num_blocks >= 2)
+                             ? 2
+                             : ((num_blocks >= 4) ? 4 : 1));
+  int grid_y = (num_blocks + num_warps - 1) / num_warps;
+  dim3 grid(static_cast<unsigned int>(num_tokens), static_cast<unsigned int>(grid_y));
+  dim3 block(static_cast<unsigned int>(num_warps * 32));
+  float inv_sqrt_128 = static_cast<float>(1.0 / std::sqrt(128.0));
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  auto launch_in = [&](const auto* y_ptr) {
+    using InT = std::remove_const_t<std::remove_pointer_t<decltype(y_ptr)>>;
+    auto launch_w = [&](auto* out_ptr) {
+      using OutT = std::remove_pointer_t<decltype(out_ptr)>;
+      auto run = [&](const auto* tw_ptr) {
+        using WeightT = std::remove_const_t<std::remove_pointer_t<decltype(tw_ptr)>>;
+        moe_inv_rot128_combine_kernel<InT, OutT, WeightT><<<grid, block, 0, stream>>>(
+            y_ptr,
+            reinterpret_cast<const uint32_t*>(signs_c.data_ptr()),
+            exp_c.data_ptr<int32_t>(),
+            tw_ptr,
+            signs_c.size(1),
+            static_cast<int>(signs_c.size(0)),
+            out_ptr,
+            D,
+            static_cast<int>(top_k),
+            num_blocks,
+            inv_sqrt_128);
+      };
+      if (tw_c.scalar_type() == torch::kFloat32) run(tw_c.data_ptr<float>());
+      else if (tw_c.scalar_type() == torch::kBFloat16) run(reinterpret_cast<const __nv_bfloat16*>(tw_c.data_ptr<at::BFloat16>()));
+      else if (tw_c.scalar_type() == torch::kHalf) run(reinterpret_cast<const __half*>(tw_c.data_ptr<at::Half>()));
+      else TORCH_CHECK(false, "moe_inv_rot_out_combine: unsupported topk_weights dtype ", tw_c.scalar_type());
+    };
+
+    if (out_dtype == torch::kFloat32) launch_w(out.data_ptr<float>());
+    else if (out_dtype == torch::kBFloat16) launch_w(reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()));
+    else if (out_dtype == torch::kFloat16) launch_w(reinterpret_cast<__half*>(out.data_ptr<at::Half>()));
+    else TORCH_CHECK(false, "moe_inv_rot_out_combine: unsupported out_dtype ", out_dtype);
+  };
+
+  if (y_in.scalar_type() == torch::kFloat32) {
+    launch_in(y_in.data_ptr<float>());
+  } else {
+    launch_in(reinterpret_cast<const __nv_bfloat16*>(y_in.data_ptr<at::BFloat16>()));
+  }
+  return out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+moe_inv_rot_silu_rot_a8(
+    const torch::Tensor& w13_rot,
+    const torch::Tensor& w13_out_signs,
+    const torch::Tensor& w2_sign_in,
+    const torch::Tensor& expert_per_row,
+    bool w2_shared_sign,
+    int64_t rot_out,
+    int64_t rot_in,
+    int64_t a8_block_size,
+    double clamp_limit) {
+  TORCH_CHECK(w13_rot.is_cuda() && w13_out_signs.is_cuda() && w2_sign_in.is_cuda() && expert_per_row.is_cuda(),
+              "moe_inv_rot_silu_rot_a8: inputs must be CUDA");
+  TORCH_CHECK(rot_out == 128 && rot_in == 128 && a8_block_size == 128,
+              "moe_inv_rot_silu_rot_a8: requires rot_out=rot_in=a8_block_size=128");
+  TORCH_CHECK(w13_rot.dim() == 2 && (w13_rot.size(1) % 256) == 0,
+              "moe_inv_rot_silu_rot_a8: w13_rot must be 2D [R, 2*I] with I multiple of 128");
+
+  torch::Tensor w13_in;
+  if (w13_rot.scalar_type() == torch::kFloat32 || w13_rot.scalar_type() == torch::kBFloat16) {
+    w13_in = w13_rot.contiguous();
+  } else {
+    w13_in = w13_rot.to(torch::kFloat32).contiguous();
+  }
+  auto w13_s = w13_out_signs.contiguous();
+  auto w2_s = w2_sign_in.contiguous();
+  auto exp_c = expert_per_row.to(torch::kInt32).contiguous();
+
+  int64_t R = w13_in.size(0);
+  int64_t I = w13_in.size(1) / 2;
+  int64_t num_blocks = I / 128;
+  TORCH_CHECK(exp_c.numel() == R, "moe_inv_rot_silu_rot_a8: expert_per_row size != R");
+  TORCH_CHECK(w13_s.dim() == 2 && w13_s.element_size() == 4, "moe_inv_rot_silu_rot_a8: invalid w13_out_signs");
+  TORCH_CHECK(w2_s.element_size() == 4, "moe_inv_rot_silu_rot_a8: invalid w2_sign_in");
+  if (!w2_shared_sign) {
+    TORCH_CHECK(w2_s.dim() == 2 && w2_s.size(0) == w13_s.size(0),
+                "moe_inv_rot_silu_rot_a8: per-expert w2_sign_in shape mismatch");
+  }
+
+  c10::cuda::CUDAGuard device_guard(w13_in.device());
+  auto opts = w13_in.options();
+  auto a_i8 = torch::empty({R, I}, opts.dtype(torch::kInt8));
+  auto scale = torch::empty({R, num_blocks}, opts.dtype(torch::kFloat32));
+  auto block_sum = torch::empty({R, num_blocks}, opts.dtype(torch::kInt32));
+  auto s_tok = torch::empty({R}, opts.dtype(torch::kFloat32));
+  if (R == 0 || I == 0) return {a_i8, scale, s_tok, block_sum};
+
+  int num_warps;
+  if (num_blocks <= 16) {
+    num_warps = static_cast<int>(num_blocks);
+  } else {
+    int max_w = (R <= 16) ? 16 : 8;
+    num_warps = max_w;
+    for (int w = max_w; w >= 4; --w) {
+      if ((num_blocks % w) == 0) {
+        num_warps = w;
+        break;
+      }
+    }
+  }
+  if (num_warps < 1) num_warps = 1;
+  float inv_sqrt_128 = static_cast<float>(1.0 / std::sqrt(128.0));
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  auto launch = [&](const auto* w13_ptr) {
+    using InT = std::remove_const_t<std::remove_pointer_t<decltype(w13_ptr)>>;
+    moe_inv_rot128_silu_rot128_a8_kernel<InT>
+        <<<static_cast<unsigned int>(R), static_cast<unsigned int>(num_warps * 32), 0, stream>>>(
+            w13_ptr,
+            reinterpret_cast<const uint32_t*>(w13_s.data_ptr()),
+            reinterpret_cast<const uint32_t*>(w2_s.data_ptr()),
+            exp_c.data_ptr<int32_t>(),
+            w13_s.size(1),
+            w2_shared_sign ? 0 : w2_s.size(1),
+            static_cast<int>(w13_s.size(0)),
+            w2_shared_sign,
+            a_i8.data_ptr<int8_t>(),
+            scale.data_ptr<float>(),
+            block_sum.data_ptr<int32_t>(),
+            s_tok.data_ptr<float>(),
+            I,
+            static_cast<int>(num_blocks),
+            inv_sqrt_128,
+            static_cast<float>(clamp_limit));
+  };
+
+  if (w13_in.scalar_type() == torch::kFloat32) {
+    launch(w13_in.data_ptr<float>());
+  } else {
+    launch(reinterpret_cast<const __nv_bfloat16*>(w13_in.data_ptr<at::BFloat16>()));
+  }
+  return {a_i8, scale, s_tok, block_sum};
 }
 
 }  // namespace vllm_fitq

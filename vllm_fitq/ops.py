@@ -132,6 +132,95 @@ def _fake_moe_inv_rot_out(
     )
 
 
+@torch.library.custom_op("vllm_fitq::moe_inv_rot_out_combine", mutates_args=())
+def _op_moe_inv_rot_out_combine(
+    y_rot: torch.Tensor,
+    out_signs: torch.Tensor,
+    expert_per_row: torch.Tensor,
+    topk_weights: torch.Tensor,
+    num_tokens: int,
+    top_k: int,
+    rot_out: int,
+    out_dtype_code: int,
+) -> torch.Tensor:
+    return _C.moe_inv_rot_out_combine(
+        y_rot,
+        out_signs,
+        expert_per_row,
+        topk_weights,
+        num_tokens,
+        top_k,
+        rot_out,
+        out_dtype_code,
+    )
+
+
+@_op_moe_inv_rot_out_combine.register_fake
+def _fake_moe_inv_rot_out_combine(
+    y_rot: torch.Tensor,
+    out_signs: torch.Tensor,
+    expert_per_row: torch.Tensor,
+    topk_weights: torch.Tensor,
+    num_tokens: int,
+    top_k: int,
+    rot_out: int,
+    out_dtype_code: int,
+) -> torch.Tensor:
+    return torch.empty(
+        (num_tokens, y_rot.shape[1]),
+        device=y_rot.device,
+        dtype=_CODE_TO_DTYPE[out_dtype_code],
+    )
+
+
+@torch.library.custom_op("vllm_fitq::moe_inv_rot_silu_rot_a8", mutates_args=())
+def _op_moe_inv_rot_silu_rot_a8(
+    w13_rot: torch.Tensor,
+    w13_out_signs: torch.Tensor,
+    w2_sign_in: torch.Tensor,
+    expert_per_row: torch.Tensor,
+    w2_shared_sign: bool,
+    rot_out: int,
+    rot_in: int,
+    a8_block_size: int,
+    clamp_limit: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _C.moe_inv_rot_silu_rot_a8(
+        w13_rot,
+        w13_out_signs,
+        w2_sign_in,
+        expert_per_row,
+        w2_shared_sign,
+        rot_out,
+        rot_in,
+        a8_block_size,
+        clamp_limit,
+    )
+
+
+@_op_moe_inv_rot_silu_rot_a8.register_fake
+def _fake_moe_inv_rot_silu_rot_a8(
+    w13_rot: torch.Tensor,
+    w13_out_signs: torch.Tensor,
+    w2_sign_in: torch.Tensor,
+    expert_per_row: torch.Tensor,
+    w2_shared_sign: bool,
+    rot_out: int,
+    rot_in: int,
+    a8_block_size: int,
+    clamp_limit: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    R = w13_rot.shape[0]
+    I = w13_rot.shape[1] // 2
+    nb = I // a8_block_size
+    return (
+        torch.empty((R, I), device=w13_rot.device, dtype=torch.int8),
+        torch.empty((R, nb), device=w13_rot.device, dtype=torch.float32),
+        torch.empty((R,), device=w13_rot.device, dtype=torch.float32),
+        torch.empty((R, nb), device=w13_rot.device, dtype=torch.int32),
+    )
+
+
 @torch.library.custom_op("vllm_fitq::packed_matmul", mutates_args=())
 def _op_packed_matmul(
     a_i8: torch.Tensor,
@@ -757,6 +846,52 @@ def moe_inv_rot_out(
 ) -> torch.Tensor:
     return _op_moe_inv_rot_out(
         y_rot, out_signs, expert_per_row, rot_out, dtype_to_code(out_dtype)
+    )
+
+
+def moe_inv_rot_out_combine(
+    y_rot: torch.Tensor,
+    out_signs: torch.Tensor,
+    expert_per_row: torch.Tensor,
+    topk_weights: torch.Tensor,
+    num_tokens: int,
+    top_k: int,
+    rot_out: int,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    return _op_moe_inv_rot_out_combine(
+        y_rot,
+        out_signs,
+        expert_per_row,
+        topk_weights,
+        num_tokens,
+        top_k,
+        rot_out,
+        dtype_to_code(out_dtype),
+    )
+
+
+def moe_inv_rot_silu_rot_a8(
+    w13_rot: torch.Tensor,
+    w13_out_signs: torch.Tensor,
+    w2_sign_in: torch.Tensor,
+    expert_per_row: torch.Tensor,
+    w2_shared_sign: bool,
+    rot_out: int = 128,
+    rot_in: int = 128,
+    a8_block_size: int = 128,
+    clamp_limit: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _op_moe_inv_rot_silu_rot_a8(
+        w13_rot,
+        w13_out_signs,
+        w2_sign_in,
+        expert_per_row,
+        w2_shared_sign,
+        rot_out,
+        rot_in,
+        a8_block_size,
+        clamp_limit,
     )
 
 
