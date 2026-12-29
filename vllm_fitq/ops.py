@@ -142,6 +142,7 @@ def _op_moe_inv_rot_out_combine(
     top_k: int,
     rot_out: int,
     out_dtype_code: int,
+    expert_id_offset: int = 0,
 ) -> torch.Tensor:
     return _C.moe_inv_rot_out_combine(
         y_rot,
@@ -152,6 +153,7 @@ def _op_moe_inv_rot_out_combine(
         top_k,
         rot_out,
         out_dtype_code,
+        expert_id_offset,
     )
 
 
@@ -165,6 +167,7 @@ def _fake_moe_inv_rot_out_combine(
     top_k: int,
     rot_out: int,
     out_dtype_code: int,
+    expert_id_offset: int = 0,
 ) -> torch.Tensor:
     return torch.empty(
         (num_tokens, y_rot.shape[1]),
@@ -184,6 +187,8 @@ def _op_moe_inv_rot_silu_rot_a8(
     rot_in: int,
     a8_block_size: int,
     clamp_limit: float,
+    expert_id_offset: int = 0,
+    return_block_sum: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return _C.moe_inv_rot_silu_rot_a8(
         w13_rot,
@@ -195,6 +200,8 @@ def _op_moe_inv_rot_silu_rot_a8(
         rot_in,
         a8_block_size,
         clamp_limit,
+        expert_id_offset,
+        return_block_sum,
     )
 
 
@@ -209,15 +216,84 @@ def _fake_moe_inv_rot_silu_rot_a8(
     rot_in: int,
     a8_block_size: int,
     clamp_limit: float,
+    expert_id_offset: int = 0,
+    return_block_sum: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     R = w13_rot.shape[0]
     I = w13_rot.shape[1] // 2
     nb = I // a8_block_size
+    bsum = (
+        torch.empty((R, nb), device=w13_rot.device, dtype=torch.int32)
+        if return_block_sum
+        else torch.empty((0,), device=w13_rot.device, dtype=torch.int32)
+    )
     return (
         torch.empty((R, I), device=w13_rot.device, dtype=torch.int8),
         torch.empty((R, nb), device=w13_rot.device, dtype=torch.float32),
         torch.empty((R,), device=w13_rot.device, dtype=torch.float32),
-        torch.empty((R, nb), device=w13_rot.device, dtype=torch.int32),
+        bsum,
+    )
+
+
+@torch.library.custom_op("vllm_fitq::moe_prep_rot_align_16", mutates_args=())
+def _op_moe_prep_rot_align_16(
+    x: torch.Tensor,
+    sign_in: torch.Tensor | None,
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    global_num_experts: int,
+    num_local_experts: int,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _C.moe_prep_rot_align_16(
+        x, sign_in, topk_ids, expert_map, global_num_experts, num_local_experts
+    )
+
+
+@_op_moe_prep_rot_align_16.register_fake
+def _fake_moe_prep_rot_align_16(
+    x: torch.Tensor,
+    sign_in: torch.Tensor | None,
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    global_num_experts: int,
+    num_local_experts: int,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    M, K = x.shape
+    R = M * topk_ids.shape[1]
+    nb = K // 128
+    max_blocks = max(1, R)
+    max_dense = max(1, R // 3)
+    dev = x.device
+    return (
+        torch.empty((M, K), device=dev, dtype=torch.int8),
+        torch.empty((M, nb), device=dev, dtype=torch.float32),
+        torch.empty((M,), device=dev, dtype=torch.float32),
+        torch.empty((max_blocks * 16,), device=dev, dtype=torch.int32),
+        torch.empty((max_blocks,), device=dev, dtype=torch.int32),
+        torch.empty((1,), device=dev, dtype=torch.int32),
+        torch.empty((max_blocks,), device=dev, dtype=torch.int32),
+        torch.empty((max_dense,), device=dev, dtype=torch.int32),
+        torch.empty((2,), device=dev, dtype=torch.int32),
     )
 
 
@@ -636,6 +712,10 @@ def _op_moe_packed_gemm_mixed_fused_into(
     code_mask: int,
     code_units: list[float],
     a8_block_size: int,
+    sparse_bids: torch.Tensor | None = None,
+    dense_bids: torch.Tensor | None = None,
+    bucket_counts: torch.Tensor | None = None,
+    unique_experts_per_token: bool = False,
 ) -> None:
     _C.moe_packed_gemm_mixed_fused_into(
         out,
@@ -657,6 +737,10 @@ def _op_moe_packed_gemm_mixed_fused_into(
         code_mask,
         code_units,
         a8_block_size,
+        sparse_bids,
+        dense_bids,
+        bucket_counts,
+        unique_experts_per_token,
     )
 
 
@@ -681,6 +765,10 @@ def _fake_moe_packed_gemm_mixed_fused_into(
     code_mask: int,
     code_units: list[float],
     a8_block_size: int,
+    sparse_bids: torch.Tensor | None = None,
+    dense_bids: torch.Tensor | None = None,
+    bucket_counts: torch.Tensor | None = None,
+    unique_experts_per_token: bool = False,
 ) -> None:
     return None
 
@@ -858,6 +946,7 @@ def moe_inv_rot_out_combine(
     top_k: int,
     rot_out: int,
     out_dtype: torch.dtype,
+    expert_id_offset: int = 0,
 ) -> torch.Tensor:
     return _op_moe_inv_rot_out_combine(
         y_rot,
@@ -868,6 +957,7 @@ def moe_inv_rot_out_combine(
         top_k,
         rot_out,
         dtype_to_code(out_dtype),
+        expert_id_offset,
     )
 
 
@@ -881,6 +971,8 @@ def moe_inv_rot_silu_rot_a8(
     rot_in: int = 128,
     a8_block_size: int = 128,
     clamp_limit: float = 0.0,
+    expert_id_offset: int = 0,
+    return_block_sum: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return _op_moe_inv_rot_silu_rot_a8(
         w13_rot,
@@ -892,6 +984,31 @@ def moe_inv_rot_silu_rot_a8(
         rot_in,
         a8_block_size,
         clamp_limit,
+        expert_id_offset,
+        return_block_sum,
+    )
+
+
+def moe_prep_rot_align_16(
+    x: torch.Tensor,
+    sign_in: torch.Tensor | None,
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    global_num_experts: int,
+    num_local_experts: int,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    return _op_moe_prep_rot_align_16(
+        x, sign_in, topk_ids, expert_map, global_num_experts, num_local_experts
     )
 
 
@@ -1136,6 +1253,10 @@ def moe_packed_gemm_mixed_fused_into(
     code_mask: int,
     code_units: list[float],
     a8_block_size: int = 128,
+    sparse_bids: torch.Tensor | None = None,
+    dense_bids: torch.Tensor | None = None,
+    bucket_counts: torch.Tensor | None = None,
+    unique_experts_per_token: bool = False,
 ) -> None:
     _op_moe_packed_gemm_mixed_fused_into(
         out,
@@ -1157,6 +1278,10 @@ def moe_packed_gemm_mixed_fused_into(
         code_mask,
         code_units,
         a8_block_size,
+        sparse_bids,
+        dense_bids,
+        bucket_counts,
+        unique_experts_per_token,
     )
 
 

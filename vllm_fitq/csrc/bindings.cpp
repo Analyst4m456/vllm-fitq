@@ -47,15 +47,29 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("moe_inv_rot_out_combine",
         [](const torch::Tensor& y_rot, const torch::Tensor& out_signs,
            const torch::Tensor& expert_per_row, const torch::Tensor& topk_weights,
-           int64_t num_tokens, int64_t top_k, int64_t rot_out, int64_t out_dtype_code) {
+           int64_t num_tokens, int64_t top_k, int64_t rot_out, int64_t out_dtype_code,
+           int64_t expert_id_offset) {
           return vllm_fitq::moe_inv_rot_out_combine(
               y_rot, out_signs, expert_per_row, topk_weights,
-              num_tokens, top_k, rot_out, decode_dtype_code(out_dtype_code));
+              num_tokens, top_k, rot_out, decode_dtype_code(out_dtype_code),
+              expert_id_offset);
         },
+        pybind11::arg("y_rot"), pybind11::arg("out_signs"), pybind11::arg("expert_per_row"),
+        pybind11::arg("topk_weights"), pybind11::arg("num_tokens"), pybind11::arg("top_k"),
+        pybind11::arg("rot_out"), pybind11::arg("out_dtype_code"),
+        pybind11::arg("expert_id_offset") = 0,
         "Fused Stage 4 (MoE w2): inv_rot_out(128) + topk_weights + FP32-accumulated combine");
 
   m.def("moe_inv_rot_silu_rot_a8", &vllm_fitq::moe_inv_rot_silu_rot_a8,
+        pybind11::arg("w13_rot"), pybind11::arg("w13_out_signs"), pybind11::arg("w2_sign_in"),
+        pybind11::arg("expert_per_row"), pybind11::arg("w2_shared_sign"),
+        pybind11::arg("rot_out"), pybind11::arg("rot_in"), pybind11::arg("a8_block_size"),
+        pybind11::arg("clamp_limit"), pybind11::arg("expert_id_offset") = 0,
+        pybind11::arg("return_block_sum") = true,
         "Fused mid-MoE: w13 inv_rot_out(128) + SiLU-and-mul (optional clamp) + w2 rot_a8_quant(128)");
+
+  m.def("moe_prep_rot_align_16", &vllm_fitq::moe_prep_rot_align_16,
+        "Single-launch decode MoE prep: 1-CTA align+Pigeonhole classify (block 0) + rot128_a8 (blocks 1..M)");
 
   m.def("packed_gemv",
         [](const torch::Tensor& a_i8, const torch::Tensor& scale, const torch::Tensor& s_tok,
@@ -166,7 +180,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Grouped MoE mixed-code GEMV/MMA writing in-place into out (CUDA Graph safe)");
 
   m.def("moe_packed_gemm_mixed_fused_into", &vllm_fitq::moe_packed_gemm_mixed_fused_into,
-        "Grouped MoE fused multi-code GEMV/MMA writing in-place into out (single-launch decode, CUDA Graph safe)");
+        pybind11::arg("out"), pybind11::arg("a_i8"), pybind11::arg("scale"), pybind11::arg("s_tok"),
+        pybind11::arg("streams_flat"), pybind11::arg("expert_stream_offsets"),
+        pybind11::arg("expert_code_ids"), pybind11::arg("s_row"),
+        pybind11::arg("sorted_token_ids"), pybind11::arg("expert_ids"),
+        pybind11::arg("num_tokens_post_padded"), pybind11::arg("topk_weights"),
+        pybind11::arg("num_valid_tokens"), pybind11::arg("top_k"),
+        pybind11::arg("a_row_div"), pybind11::arg("block_size"),
+        pybind11::arg("code_mask"), pybind11::arg("code_units"),
+        pybind11::arg("a8_block_size"),
+        pybind11::arg("sparse_bids") = std::nullopt,
+        pybind11::arg("dense_bids") = std::nullopt,
+        pybind11::arg("bucket_counts") = std::nullopt,
+        pybind11::arg("unique_experts_per_token") = false,
+        "Grouped MoE fused multi-code GEMV/MMA writing in-place into out (single-launch decode & prefill, CUDA Graph safe)");
 
   m.def("moe_packed_a16_gemm_into", &vllm_fitq::moe_packed_a16_gemm_into,
         "Grouped MoE unrotated A16 packed GEMM writing in-place into out (rot_in == 1)");

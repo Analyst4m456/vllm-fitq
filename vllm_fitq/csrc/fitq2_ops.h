@@ -52,7 +52,8 @@ torch::Tensor moe_inv_rot_out_combine(
     int64_t num_tokens,
     int64_t top_k,
     int64_t rot_out,
-    c10::ScalarType out_dtype);
+    c10::ScalarType out_dtype,
+    int64_t expert_id_offset = 0);
 
 // Fused mid-MoE transition: w13 inv_rot_out(128) + SiLU-and-mul (optional clamp) + w2 rot_a8_quant(128).
 // Eliminates [M*top_k, 2*I] and [M*top_k, I] intermediate global memory roundtrips.
@@ -66,7 +67,30 @@ moe_inv_rot_silu_rot_a8(
     int64_t rot_out,
     int64_t rot_in,
     int64_t a8_block_size,
-    double clamp_limit);
+    double clamp_limit,
+    int64_t expert_id_offset = 0,
+    bool return_block_sum = true);
+
+// Single-launch decode MoE prep co-kernel (block_size=16, R <= 512, num_local_experts <= 512):
+// block 0 runs 1-CTA moe_align_and_classify_16 (Pigeonhole-compacted sparse/dense block lists),
+// blocks 1..M run rot128_a8_128_fused_stok (20 warps, bsum=nullptr).
+std::tuple<
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor>
+moe_prep_rot_align_16(
+    const torch::Tensor& x,
+    const std::optional<torch::Tensor>& sign_in,
+    const torch::Tensor& topk_ids,
+    const std::optional<torch::Tensor>& expert_map,
+    int64_t global_num_experts,
+    int64_t num_local_experts);
 
 // Stage 2+3 Regime A (decode, small M): dp4a GEMV over input-major [K/16, N/16, W] tiles.
 // Output is FP32 [M, N] (when rot_out > 1) or out_dtype [M, N] (when rot_out == 1).
@@ -247,7 +271,11 @@ void moe_packed_gemm_mixed_fused_into(
     int64_t block_size,
     int64_t code_mask,
     const std::vector<double>& code_units,
-    int64_t a8_block_size);
+    int64_t a8_block_size,
+    const std::optional<torch::Tensor>& sparse_bids = std::nullopt,
+    const std::optional<torch::Tensor>& dense_bids = std::nullopt,
+    const std::optional<torch::Tensor>& bucket_counts = std::nullopt,
+    bool unique_experts_per_token = false);
 
 // Grouped MoE unrotated A16 packed GEMM (rot_in == 1, FORMAT.md §4) writing in-place into `out`.
 void moe_packed_a16_gemm_into(

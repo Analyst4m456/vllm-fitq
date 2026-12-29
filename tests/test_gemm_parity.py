@@ -1335,3 +1335,224 @@ def test_moe_hybrid16_dag_multilayer_cuda_graph_parity(K: int, N: int):
         graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(g_out, out_h16)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("use_emap", [False, True])
+@pytest.mark.parametrize("M", [1, 2, 6, 12, 24])
+def test_moe_prep_rot_align_16_and_pigeonhole_parity(M: int, use_emap: bool):
+    """Verify single-launch moe_prep_rot_align_16 + Pigeonhole floor(slots/3) compacted W13/W2 + 40L CG."""
+    device = torch.device("cuda")
+    n_hot = 4 if use_emap else 0
+    E_loc = 12
+    global_e = n_hot + E_loc
+    top_k = 6
+    D, I_loc = 2048, 256  # D=2048 -> K>=2048 (split4), I_loc=256 -> K<2048 (mma16x128)
+    g = torch.Generator(device="cpu").manual_seed(4100 + M * 17 + (100 if use_emap else 0))
+
+    # Realistic distinct-per-token Zipf routing
+    ranks = torch.arange(1, global_e + 1, dtype=torch.float64)
+    probs = ranks.pow(-0.85)
+    probs = probs / probs.sum()
+    topk_ids_cpu = torch.multinomial(probs.expand(M, global_e), num_samples=top_k, replacement=False, generator=g).to(torch.int32)
+    topk_ids = topk_ids_cpu.to(device)
+    topk_weights = torch.softmax(torch.randn((M, top_k), generator=g), dim=-1).to(device)
+    emap = (
+        torch.cat([torch.full((n_hot,), -1, dtype=torch.int32), torch.arange(E_loc, dtype=torch.int32)]).to(device)
+        if use_emap
+        else None
+    )
+
+    x = torch.randn((M, D), generator=g, dtype=torch.bfloat16).to(device)
+    w13_sign = torch.randint(-(1 << 31), (1 << 31) - 1, (D // 32,), generator=g, dtype=torch.int32).to(device)
+    w13_out_signs = torch.randint(-(1 << 31), (1 << 31) - 1, (E_loc, (2 * I_loc) // 32), generator=g, dtype=torch.int32).to(device)
+    w2_sign = torch.randint(-(1 << 31), (1 << 31) - 1, (E_loc, I_loc // 32), generator=g, dtype=torch.int32).to(device)
+    w2_out_signs = torch.randint(-(1 << 31), (1 << 31) - 1, (E_loc, D // 32), generator=g, dtype=torch.int32).to(device)
+
+    codes = ("fq2p5", "fq3")
+    mask = (1 << CODE_SPECS["fq2p5"].code_id) | (1 << CODE_SPECS["fq3"].code_id)
+    units = [1.0] * 15
+    for cname in codes:
+        sp = CODE_SPECS[cname]
+        units[sp.code_id] = float(torch.tensor([sp.default_unit_hex], dtype=torch.int32).view(torch.float32).item())
+
+    def make_weights(K: int, N: int):
+        parts, offs, cids = [], [], []
+        off = 0
+        for e in range(E_loc):
+            sp = CODE_SPECS[codes[e % 2]]
+            st = torch.randint(-(1 << 31), (1 << 31) - 1, (K // 16, N // 16, sp.W), generator=g, dtype=torch.int32).to(device)
+            parts.append(st.reshape(-1))
+            offs.append(off)
+            off += st.numel()
+            cids.append(sp.code_id)
+        s_row = (0.03 + 0.05 * torch.rand((E_loc, N), generator=g, dtype=torch.float32)).to(device)
+        return (
+            torch.cat(parts, dim=0),
+            torch.tensor(offs, device=device, dtype=torch.int64),
+            torch.tensor(cids, device=device, dtype=torch.int32),
+            s_row,
+        )
+
+    w13_st, w13_off, w13_cid, w13_sr = make_weights(D, 2 * I_loc)
+    w2_st, w2_off, w2_cid, w2_sr = make_weights(I_loc, D)
+
+    # Reference path: rot_a8_quant + Python _build_aligned_moe_blocks + uncompacted bs=16
+    a13_ref, sc13_ref, st13_ref, _ = ops.rot_a8_quant(x, w13_sign, 128, 128)
+    mapped_ids_cpu = topk_ids_cpu - n_hot if use_emap else topk_ids_cpu
+    sids_ref, eids_ref, ntp_ref = _build_aligned_moe_blocks(mapped_ids_cpu, E_loc, 16, device)
+    flat_e_ref = mapped_ids_cpu.reshape(-1).to(device)
+    R = M * top_k
+    w13_ref = torch.zeros((R, 2 * I_loc), device=device, dtype=torch.bfloat16)
+    ops.moe_packed_gemm_mixed_fused_into(
+        w13_ref, a13_ref, sc13_ref, st13_ref, w13_st, w13_off, w13_cid, w13_sr,
+        sids_ref, eids_ref, ntp_ref, None, M, top_k, top_k, 16, mask, units, 128,
+    )
+    a2_ref, sc2_ref, st2_ref, _ = ops.moe_inv_rot_silu_rot_a8(
+        w13_ref, w13_out_signs, w2_sign, flat_e_ref, False, 128, 128, 128, 10.0,
+    )
+    w2_ref = torch.zeros((R, D), device=device, dtype=torch.bfloat16)
+    ops.moe_packed_gemm_mixed_fused_into(
+        w2_ref, a2_ref, sc2_ref, st2_ref, w2_st, w2_off, w2_cid, w2_sr,
+        sids_ref, eids_ref, ntp_ref, None, M, top_k, 1, 16, mask, units, 128,
+    )
+    out_ref = ops.moe_inv_rot_out_combine(
+        w2_ref, w2_out_signs, flat_e_ref, topk_weights.reshape(-1), M, top_k, 128, torch.bfloat16,
+    )
+
+    # Pass 4 fast path: single-launch moe_prep_rot_align_16 + Pigeonhole compacted buckets + expert_id_offset
+    def run_pass4():
+        a13, sc13, st13, sids, eids, ntp, sp_bids, dn_bids, bcnt = ops.moe_prep_rot_align_16(
+            x, w13_sign, topk_ids, emap, global_e, E_loc
+        )
+        w13_o = torch.empty((R, 2 * I_loc), device=device, dtype=torch.bfloat16)
+        ops.moe_packed_gemm_mixed_fused_into(
+            w13_o, a13, sc13, st13, w13_st, w13_off, w13_cid, w13_sr,
+            sids, eids, ntp, None, M, top_k, top_k, 16, mask, units, 128,
+            sp_bids, dn_bids, bcnt, True,
+        )
+        a2, sc2, st2, _ = ops.moe_inv_rot_silu_rot_a8(
+            w13_o, w13_out_signs, w2_sign, topk_ids.reshape(-1), False, 128, 128, 128, 10.0,
+            expert_id_offset=n_hot, return_block_sum=False,
+        )
+        w2_o = torch.empty((R, D), device=device, dtype=torch.bfloat16)
+        ops.moe_packed_gemm_mixed_fused_into(
+            w2_o, a2, sc2, st2, w2_st, w2_off, w2_cid, w2_sr,
+            sids, eids, ntp, None, M, top_k, 1, 16, mask, units, 128,
+            sp_bids, dn_bids, bcnt, True,
+        )
+        return ops.moe_inv_rot_out_combine(
+            w2_o, w2_out_signs, topk_ids.reshape(-1), topk_weights.reshape(-1), M, top_k, 128,
+            torch.bfloat16, expert_id_offset=n_hot,
+        )
+
+    out_p4 = run_pass4()
+    torch.testing.assert_close(out_p4, out_ref, rtol=1e-2, atol=1e-2)
+    assert torch.equal(out_p4, run_pass4())  # deterministic eager
+
+    # CUDA Graph replay bit-exact check (including 0-local-block all-Hot edge case if use_emap)
+    if M == 6:
+        for _ in range(2):
+            run_pass4()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            g_out = run_pass4()
+        for _ in range(3):
+            graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(g_out, out_p4)
+
+        if use_emap:
+            # All tokens routed to Hot experts [0..n_hot-1] -> n_blocks=0, bucket_counts=(0,0)
+            hot_ids = torch.arange(n_hot, device=device, dtype=torch.int32).repeat(M, 2)[:, :top_k].contiguous()
+            a13, sc13, st13, sids, eids, ntp, sp_bids, dn_bids, bcnt = ops.moe_prep_rot_align_16(
+                x, w13_sign, hot_ids, emap, global_e, E_loc
+            )
+            assert int(ntp.item()) == 0
+            assert bcnt.tolist() == [0, 0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("band_codes", [("fq2p5", "fq3"), ("fq2", "fq3", "fq3p5", "fq4"), ("fq3p5", "fq4", "fq4p5")])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+def test_moe_mma64_v4_mi_mask_and_bands_parity(band_codes: tuple[str, ...], out_dtype: torch.dtype):
+    """Verify 4-warp BK=128 mma64x128 V4 mixed-band kernels, coalesced BF16 epilogue, and all 16 mi_mask patterns."""
+    device = torch.device("cuda")
+    E, top_k = 16, 4
+    K, N = 512, 256
+    M = 160  # R = 640 slots
+    g = torch.Generator(device="cpu").manual_seed(4200 + len(band_codes) * 31 + (1 if out_dtype == torch.float32 else 0))
+
+    x = torch.randn((M, K), generator=g, dtype=torch.bfloat16).to(device)
+    sign_in = torch.randint(-(1 << 31), (1 << 31) - 1, (K // 32,), generator=g, dtype=torch.int32).to(device)
+    a_i8, scale, s_tok, _ = ops.rot_a8_quant(x, sign_in, rot_in=128, a8_block_size=128)
+    topk_weights = torch.softmax(torch.randn((M, top_k), generator=g), dim=-1).to(device)
+
+    # Craft 16 blocks covering ALL 16 4-bit mi_mask patterns (0b0000 .. 0b1111), including non-contiguous gaps!
+    R = M * top_k
+    sids_list: list[int] = []
+    eids_list: list[int] = []
+    next_slot = 0
+    for mask_pat in range(16):
+        eids_list.append(mask_pat)
+        blk = [R] * 64
+        for mi in range(4):
+            if mask_pat & (1 << mi):
+                # Populate 1..5 rows inside this 16-row slice with non-contiguous offsets
+                n_rows = 1 + ((mask_pat + mi) % 5)
+                for r_off in range(n_rows):
+                    if next_slot < R:
+                        blk[mi * 16 + ((r_off * 3) % 16)] = next_slot
+                        next_slot += 1
+        sids_list.extend(blk)
+
+    sids_64 = torch.tensor(sids_list, device=device, dtype=torch.int32)
+    eids_64 = torch.tensor(eids_list, device=device, dtype=torch.int32)
+    ntp_64 = torch.tensor([len(sids_list)], device=device, dtype=torch.int32)
+
+    parts, offs, cids = [], [], []
+    off = 0
+    code_mask = 0
+    units = [1.0] * 15
+    for e in range(E):
+        cname = band_codes[e % len(band_codes)]
+        sp = CODE_SPECS[cname]
+        code_mask |= 1 << sp.code_id
+        units[sp.code_id] = float(torch.tensor([sp.default_unit_hex], dtype=torch.int32).view(torch.float32).item())
+        st = torch.randint(-(1 << 31), (1 << 31) - 1, (K // 16, N // 16, sp.W), generator=g, dtype=torch.int32).to(device)
+        parts.append(st.reshape(-1))
+        offs.append(off)
+        off += st.numel()
+        cids.append(sp.code_id)
+    streams_flat = torch.cat(parts, dim=0)
+    t_off = torch.tensor(offs, device=device, dtype=torch.int64)
+    t_cid = torch.tensor(cids, device=device, dtype=torch.int32)
+    s_row = (0.03 + 0.05 * torch.rand((E, N), generator=g, dtype=torch.float32)).to(device)
+
+    # Reference: per-code dense dequant + exact FP32 matmul on populated slots
+    out_ref = torch.zeros((R, N), device=device, dtype=torch.float32)
+    out_v4 = torch.zeros((R, N), device=device, dtype=out_dtype)
+    ops.moe_packed_gemm_mixed_fused_into(
+        out_v4, a_i8, scale, s_tok, streams_flat, t_off, t_cid, s_row,
+        sids_64, eids_64, ntp_64, topk_weights.reshape(-1),
+        M, top_k, top_k, 64, code_mask, units, 128,
+    )
+
+    # Build reference using single-code block_size=16 equivalent per active slot
+    for b_idx, e in enumerate(eids_list):
+        slots_b = [s for s in sids_list[b_idx * 64 : (b_idx + 1) * 64] if s < R]
+        if not slots_b:
+            continue
+        sp = CODE_SPECS[band_codes[e % len(band_codes)]]
+        st_e = streams_flat[offs[e] : offs[e] + (K // 16) * (N // 16) * sp.W].view(K // 16, N // 16, sp.W)
+        w_f32 = ops.dequant_packed_weight(st_e, s_row[e], sp.code_id, units[sp.code_id])  # [N, K]
+        a_rows = torch.tensor([s // top_k for s in slots_b], device=device, dtype=torch.long)
+        # Dequantize A8 rows identically to Stage 2+3 reference
+        a_deq = (a_i8[a_rows].float().view(-1, K // 128, 128) * scale[a_rows].unsqueeze(-1)).view(-1, K)
+        y_b = a_deq @ w_f32.T
+        tw_b = topk_weights.reshape(-1)[torch.tensor(slots_b, device=device, dtype=torch.long)].unsqueeze(-1)
+        out_ref[torch.tensor(slots_b, device=device, dtype=torch.long)] = y_b * tw_b
+
+    tol = 2e-2 if out_dtype == torch.bfloat16 else 2e-3
+    torch.testing.assert_close(out_v4, out_ref.to(out_dtype), rtol=tol, atol=tol)

@@ -130,20 +130,27 @@ struct MoeAuxStreamState {
 };
 
 MoeAuxStreamState& get_moe_aux_stream(int device_idx, cudaStream_t cur_stream) {
+  (void)cur_stream;
   static MoeAuxStreamState states[64];
   TORCH_CHECK(device_idx >= 0 && device_idx < 64, "Invalid CUDA device index: ", device_idx);
   auto& st = states[device_idx];
   if (st.stream == nullptr) {
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    cudaError_t cap_err = cudaStreamIsCapturing(cur_stream, &cap_status);
-    if (cap_err == cudaSuccess && cap_status == cudaStreamCaptureStatusNone) {
-      TORCH_CHECK(cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) == cudaSuccess,
-                  "moe: cudaStreamCreateWithFlags failed");
-      TORCH_CHECK(cudaEventCreateWithFlags(&st.ev_fork, cudaEventDisableTiming) == cudaSuccess,
-                  "moe: cudaEventCreateWithFlags(ev_fork) failed");
-      TORCH_CHECK(cudaEventCreateWithFlags(&st.ev_join, cudaEventDisableTiming) == cudaSuccess,
-                  "moe: cudaEventCreateWithFlags(ev_join) failed");
+    // Relax capture mode during one-time non-blocking stream/event creation so aux_stream
+    // can never silently degrade to nullptr if eager warmup ran only at block_size == 64.
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    cudaError_t ex_err = cudaThreadExchangeStreamCaptureMode(&mode);
+    cudaError_t e1 = cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking);
+    cudaError_t e2 = (e1 == cudaSuccess)
+                         ? cudaEventCreateWithFlags(&st.ev_fork, cudaEventDisableTiming)
+                         : e1;
+    cudaError_t e3 = (e2 == cudaSuccess)
+                         ? cudaEventCreateWithFlags(&st.ev_join, cudaEventDisableTiming)
+                         : e2;
+    if (ex_err == cudaSuccess) {
+      cudaThreadExchangeStreamCaptureMode(&mode);
     }
+    TORCH_CHECK(e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess,
+                "moe: aux stream/event creation failed");
   }
   return st;
 }
@@ -767,7 +774,9 @@ void moe_packed_gemv_sparse16_kernel(
     int num_valid_slots,
     int a_row_div,
     int num_blocks_max,
-    float unit) {
+    float unit,
+    const int32_t* __restrict__ block_map = nullptr,
+    const int32_t* __restrict__ num_mapped_blocks = nullptr) {
   using T = FitqCodeTraits<CodeId>;
   constexpr bool kSingleNt = (T::kW >= 16);
   constexpr int kGroups = 4 / kSplits;
@@ -775,11 +784,18 @@ void moe_packed_gemv_sparse16_kernel(
   constexpr int kRedElems = (kSplits > 1) ? (4 * 2 * kRedStride) : 1;
 
   int bid_n = static_cast<int>(blockIdx.x);
-  int bid_m = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
-  if (bid_m >= num_blocks_max) return;
+  int bid_idx = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
+  if (bid_idx >= num_blocks_max) return;
 
+  int bid_m;
+  if (block_map != nullptr) {
+    if (bid_idx >= num_mapped_blocks[0]) return;
+    bid_m = block_map[bid_idx];
+  } else {
+    bid_m = bid_idx;
+    if (bid_m * 16 >= num_tokens_post_padded[0]) return;
+  }
   int m_base = bid_m * 16;
-  if (m_base >= num_tokens_post_padded[0]) return;
 
   int expert_id = expert_ids[bid_m];
   if (expert_id < 0 || expert_id >= E) return;
@@ -1057,18 +1073,27 @@ void moe_packed_gemv_sparse16_mixed_band_kernel(
     int num_valid_slots,
     int a_row_div,
     int num_blocks_max,
-    FitqCodeUnits units) {
+    FitqCodeUnits units,
+    const int32_t* __restrict__ block_map = nullptr,
+    const int32_t* __restrict__ num_mapped_blocks = nullptr) {
   constexpr bool kSingleNt = moe_band_is_single_nt<BandId>();
   constexpr int kGroups = 4 / kSplits;
   constexpr int kRedStride = kSingleNt ? 16 : 32;
   constexpr int kRedElems = (kSplits > 1) ? (4 * 2 * kRedStride) : 1;
 
   int bid_n = static_cast<int>(blockIdx.x);
-  int bid_m = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
-  if (bid_m >= num_blocks_max) return;
+  int bid_idx = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
+  if (bid_idx >= num_blocks_max) return;
 
+  int bid_m;
+  if (block_map != nullptr) {
+    if (bid_idx >= num_mapped_blocks[0]) return;
+    bid_m = block_map[bid_idx];
+  } else {
+    bid_m = bid_idx;
+    if (bid_m * 16 >= num_tokens_post_padded[0]) return;
+  }
   int m_base = bid_m * 16;
-  if (m_base >= num_tokens_post_padded[0]) return;
 
   int expert_id = expert_ids[bid_m];
   if (expert_id < 0 || expert_id >= E) return;
@@ -1358,117 +1383,73 @@ void moe_packed_gemv_mixed_band_kernel(
 }
 
 // ============================================================================
-// 2. Upgraded MoE Prefill INT8 Tensor Core MMA Kernel V3:
+// 2. Upgraded MoE Prefill INT8 Tensor Core MMA Kernel V3.5:
 //    BM=64, BN=128, BK=64, 8W (256T, 2 CTAs/SM = 16W/SM), 3-stage A + 2-stage B/W
 //    (1 __syncthreads()/BK=64), even-pair ldmatrix.x4, ^32u XOR, 0xFFFFFFFFu shuffle,
-//    RZ init + k64_per_kb==2 unrolled loop with interleaved per-mi I2F+FFMA flush!
+//    RZ init + k64_per_kb==2 unrolled loop with interleaved per-mi I2F+FFMA flush,
+//    4-bit CTA-uniform mi_mask 16-row skip, SMEM-coalesced 64B uint4 BF16 epilogue,
+//    and single-launch fused mixed-code bands (BAND_MID2/MID3/CORE4/HI3)!
 // ============================================================================
-template <int CodeId>
+template <int kWPad>
 struct alignas(128) MoeMmaSmemV3 {
-  using T = FitqCodeTraits<CodeId>;
-  static constexpr int kWPad = (T::kW <= 16) ? 16 : ((T::kW + 3) & ~3);
-  uint4 A[3][64][4];           // 12,288 B (offset 0, 128B aligned)
-  uint4 B[2][128][4];          // 16,384 B (offset 12,288, 64B aligned)
-  uint32_t W[2][8][4][kWPad];  //  4,096..12,288 B (16B-aligned kWPad)
-  int32_t s_slots[64];         //    256 B
-  int32_t s_arows[64];         //    256 B
+  union {
+    struct {
+      uint4 A[3][64][4];           // 12,288 B (offset 0, 128B aligned)
+      uint4 B[2][128][4];          // 16,384 B (offset 12,288, 64B aligned)
+      uint32_t W[2][8][4][kWPad];  //  4,096..12,288 B (16B-aligned kWPad)
+    } pipe;
+    uint16_t epi_b16[8][16][40];   // 10,240 B (warp-private 16x32 BF16 staging, 80B stride = 0 conflicts)
+  } u;
+  int32_t s_slots[64];             //    256 B
+  int32_t s_arows[64];             //    256 B
+  uint32_t s_mi_mask_lo;           //      4 B (bits 0..1 for rows 0..31)
+  uint32_t s_mi_mask_hi;           //      4 B (bits 0..1 for rows 32..63)
+  uint32_t _pad[2];                //      8 B
 };
 
-template <int CodeId>
-__global__ __launch_bounds__(256, (CodeId == FQ4P5 || CodeId == FQ5P5) ? 1 : 2)
-void moe_packed_gemm_mma64x128_kernel(
+template <int BandId>
+constexpr int moe_band_max_wpad() {
+  if constexpr (BandId == BAND_MID2) return 24;
+  else if constexpr (BandId == BAND_MID3) return 28;
+  else if constexpr (BandId == BAND_CORE4) return 32;
+  else return 36;  // BAND_HI3 (FQ3P5=28, FQ4=32, FQ4P5=36)
+}
+
+template <int CodeId, int kWPad, bool kFastB128 = false>
+__device__ __forceinline__ void mma64x128_v3_kloop(
+    MoeMmaSmemV3<kWPad>& smem,
     const int8_t* __restrict__ a_i8,
     const float* __restrict__ scale,
-    const float* __restrict__ s_tok,
-    const uint32_t* __restrict__ streams,
-    const int64_t* __restrict__ expert_stream_offsets,
-    const int32_t* __restrict__ expert_code_ids,
-    const float* __restrict__ s_row,
-    const int32_t* __restrict__ sorted_token_ids,
-    const int32_t* __restrict__ expert_ids,
-    const int32_t* __restrict__ num_tokens_post_padded,
-    const float* __restrict__ topk_weights,
-    void* __restrict__ out_ptr,
-    int out_dtype_code,
-    int E,
-    int N,
-    int K,
+    const uint32_t* __restrict__ exp_streams,
+    float acc_f[2][4][4],
+    uint32_t a_cp_smem0,
+    const int8_t* a_cp_gmem0,
+    int a_cp_bytes,
+    const uint32_t a_ldm0[2],
+    const uint32_t b_ldm0[2],
+    int warp_id,
+    int warp_m,
+    int lane,
+    int gid,
+    int half_id,
+    int tile_r,
+    int bn_row,
+    int b_swz_0,
+    int b_swz_1,
+    int my_nt,
+    bool nt_valid,
+    int num_nt,
     int num_kb,
     int k64_per_kb,
-    int num_valid_slots,
-    int a_row_div,
-    int num_blocks_max,
-    float unit) {
+    uint32_t w_mi_mask) {
   using T = FitqCodeTraits<CodeId>;
 
-  int bid_n = static_cast<int>(blockIdx.x);
-  int bid_m = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
-  if (bid_m >= num_blocks_max) return;
+  constexpr uint32_t kAStageBytes = static_cast<uint32_t>(sizeof(smem.u.pipe.A[0]));
+  constexpr uint32_t kBStageBytes = static_cast<uint32_t>(sizeof(smem.u.pipe.B[0]));
+  constexpr uint32_t kWStageBytes = static_cast<uint32_t>(sizeof(smem.u.pipe.W[0]));
 
-  if (bid_m * 64 >= num_tokens_post_padded[0]) return;
-  int expert_id = expert_ids[bid_m];
-  if (expert_id < 0 || expert_id >= E) return;
-  if (expert_code_ids != nullptr && expert_code_ids[expert_id] != CodeId) return;
-
-  constexpr int kBM = 64;
-  constexpr int kBN = 128;
-
-  // Single unified __shared__ struct guarantees A at offset 0 and B at offset 12,288 (64B-aligned for ^32u).
-  __shared__ MoeMmaSmemV3<CodeId> smem;
-  static_assert((sizeof(smem.A[0]) % 64u) == 0u &&
-                    (sizeof(smem.A) % 64u) == 0u &&
-                    (sizeof(smem.B[0]) % 64u) == 0u,
-                "MoeMmaSmemV3 A/B stages must be 64B-aligned for ^32u XOR trick");
-
-  int tid = threadIdx.x;   // 0..255
-  int warp_id = tid >> 5;  // 0..7
-  int lane = tid & 31;     // 0..31
-  int gid = lane >> 2;     // 0..7
-  int tid4 = lane & 3;     // 0..3
-
-  if (tid < kBM) {
-    int32_t slot = sorted_token_ids[bid_m * kBM + tid];
-    if (slot >= 0 && slot < num_valid_slots) {
-      smem.s_slots[tid] = slot;
-      smem.s_arows[tid] = (a_row_div > 1) ? (slot / a_row_div) : slot;
-    } else {
-      smem.s_slots[tid] = -1;
-      smem.s_arows[tid] = -1;
-    }
-  }
-  __syncthreads();
-
-  int block_n = bid_n * kBN;
-  int nt_base = block_n >> 4;
-  int num_nt = N >> 4;
-  int warp_m = (warp_id >> 2) * 32;
-  int warp_n = (warp_id & 3) * 32;
-
-  int64_t num_kt = K >> 4;
   int64_t kt_stride = static_cast<int64_t>(num_nt) * T::kW;
   int64_t w_step_stride = kt_stride << 2;
-  const uint32_t* exp_streams =
-      (expert_stream_offsets != nullptr)
-          ? (streams + expert_stream_offsets[expert_id])
-          : (streams + static_cast<int64_t>(expert_id) * num_kt * kt_stride);
-  const float* exp_srow = s_row + static_cast<int64_t>(expert_id) * N;
-
-  constexpr uint32_t kAStageBytes = static_cast<uint32_t>(sizeof(smem.A[0]));
-  constexpr uint32_t kBStageBytes = static_cast<uint32_t>(sizeof(smem.B[0]));
-  constexpr uint32_t kWStageBytes = static_cast<uint32_t>(sizeof(smem.W[0]));
-
-  // Precompute A cp.async addresses (1 chunk/thread across 256T).
-  int am = tid >> 2;
-  int ac = tid & 3;
-  int arow_cp = smem.s_arows[am];
-  uint32_t a_cp_smem0 = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.A[0][am][moe_swz16(am, ac)]));
-  const int8_t* a_cp_gmem0 =
-      (arow_cp >= 0) ? (a_i8 + static_cast<int64_t>(arow_cp) * K + (ac << 4)) : a_i8;
-  int a_cp_bytes = (arow_cp >= 0) ? 16 : 0;
-
-  // Precompute W cp.async addresses (preserving 8B fallback for mixed-code offsets / W%4==2).
-  int my_nt = nt_base + warp_id;
-  bool nt_valid = (my_nt < num_nt);
   bool w_aligned16 = ((reinterpret_cast<uintptr_t>(exp_streams) & 15u) == 0u) &&
                      ((T::kW & 3) == 0) && ((kt_stride & 3) == 0);
   const uint32_t* w_nt_base = exp_streams + static_cast<int64_t>(my_nt) * T::kW;
@@ -1484,7 +1465,8 @@ void moe_packed_gemm_mma64x128_kernel(
     if (nt_valid && (idx < kTotal4)) {
       int kt_l = idx / kVec4;
       int v4 = idx - kt_l * kVec4;
-      w4_smem0[u] = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.W[0][warp_id][kt_l][v4 << 2]));
+      w4_smem0[u] = static_cast<uint32_t>(
+          __cvta_generic_to_shared(&smem.u.pipe.W[0][warp_id][kt_l][v4 << 2]));
       w4_gmem0[u] = w_nt_base + static_cast<int64_t>(kt_l) * kt_stride + (v4 << 2);
     } else {
       w4_smem0[u] = 0u;
@@ -1492,37 +1474,15 @@ void moe_packed_gemm_mma64x128_kernel(
     }
   }
 
-  // Precompute ldmatrix.x4 addresses for k_sub=0 ONLY; k_sub=1 is simply addr ^ 32u!
-  uint32_t a_ldm0[2];
-#pragma unroll
-  for (int mi = 0; mi < 2; ++mi) {
-    int a_r = warp_m + mi * 16 + (lane & 15);
-    int c0 = lane >> 4;
-    a_ldm0[mi] = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.A[0][a_r][moe_swz16(a_r, c0)]));
-  }
-  uint32_t b_ldm0[2];
-#pragma unroll
-  for (int p = 0; p < 2; ++p) {
-    int b_r = warp_n + p * 16 + ((lane >> 4) << 3) + (lane & 7);
-    int c_half = (lane >> 3) & 1;
-    b_ldm0[p] = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.B[0][b_r][moe_swz16(b_r, c_half)]));
-  }
-
-  int half_id = lane >> 4;
-  int tile_r = lane & 15;
-  int bn_row = (warp_id << 4) + tile_r;
-  int b_swz_0 = moe_swz16(bn_row, half_id);
-  int b_swz_1 = moe_swz16(bn_row, 2 + half_id);
-
-  float acc_f[2][4][4];
   int32_t acc_i[2][4][4];
+  if constexpr (!kFastB128) {
 #pragma unroll
-  for (int mi = 0; mi < 2; ++mi)
+    for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
-    for (int ni = 0; ni < 4; ++ni) {
-      acc_f[mi][ni][0] = acc_f[mi][ni][1] = acc_f[mi][ni][2] = acc_f[mi][ni][3] = 0.0f;
-      acc_i[mi][ni][0] = acc_i[mi][ni][1] = acc_i[mi][ni][2] = acc_i[mi][ni][3] = 0;
-    }
+      for (int ni = 0; ni < 4; ++ni) {
+        acc_i[mi][ni][0] = acc_i[mi][ni][1] = acc_i[mi][ni][2] = acc_i[mi][ni][3] = 0;
+      }
+  }
 
   auto issue_cp_async_A_W = [&](uint32_t a_stg_off, uint32_t w_stg_off, int k64_idx) {
     int64_t a_delta = static_cast<int64_t>(k64_idx) << 6;
@@ -1551,7 +1511,7 @@ void moe_packed_gemm_mma64x128_kernel(
           int kt_l = idx / kVec2;
           int v2 = idx - kt_l * kVec2;
           uint32_t dst_w = static_cast<uint32_t>(
-              __cvta_generic_to_shared(&smem.W[0][warp_id][kt_l][v2 << 1])) + w_stg_off;
+              __cvta_generic_to_shared(&smem.u.pipe.W[0][warp_id][kt_l][v2 << 1])) + w_stg_off;
           asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n"
                        :: "r"(dst_w), "l"(w_base + static_cast<int64_t>(kt_l) * kt_stride + (v2 << 1)));
         }
@@ -1566,133 +1526,140 @@ void moe_packed_gemm_mma64x128_kernel(
     uint4 out0, out1;
     if (nt_valid) {
       uint32_t q4_0[4], q4_1[4];
-      decode_tile_row_shfl<CodeId, true>(smem.W[w_stg][warp_id][half_id], tile_r, 0xFFFFFFFFu, q4_0);
-      decode_tile_row_shfl<CodeId, true>(smem.W[w_stg][warp_id][2 + half_id], tile_r, 0xFFFFFFFFu, q4_1);
+      decode_tile_row_shfl<CodeId, true>(smem.u.pipe.W[w_stg][warp_id][half_id], tile_r, 0xFFFFFFFFu, q4_0);
+      decode_tile_row_shfl<CodeId, true>(smem.u.pipe.W[w_stg][warp_id][2 + half_id], tile_r, 0xFFFFFFFFu, q4_1);
       out0 = make_uint4(q4_0[0], q4_0[1], q4_0[2], q4_0[3]);
       out1 = make_uint4(q4_1[0], q4_1[1], q4_1[2], q4_1[3]);
     } else {
       out0 = make_uint4(0u, 0u, 0u, 0u);
       out1 = make_uint4(0u, 0u, 0u, 0u);
     }
-    smem.B[b_stg][bn_row][b_swz_0] = out0;
-    smem.B[b_stg][bn_row][b_swz_1] = out1;
+    smem.u.pipe.B[b_stg][bn_row][b_swz_0] = out0;
+    smem.u.pipe.B[b_stg][bn_row][b_swz_1] = out1;
   };
 
   auto mma_k32 = [&](uint32_t a_stg_off, uint32_t b_stg_off, auto zero_tag, auto xor_tag) {
+    if (w_mi_mask == 0u) return;
     constexpr bool kZero = decltype(zero_tag)::value;
     constexpr uint32_t kXor = decltype(xor_tag)::value ? 32u : 0u;
     uint32_t bf[2][4];
     moe_ldmatrix_x4_addr(bf[0][0], bf[0][1], bf[0][2], bf[0][3], (b_ldm0[0] + b_stg_off) ^ kXor);
     moe_ldmatrix_x4_addr(bf[1][0], bf[1][1], bf[1][2], bf[1][3], (b_ldm0[1] + b_stg_off) ^ kXor);
-    uint32_t ab[2][4];
-    moe_ldmatrix_x4_addr(ab[0][0], ab[0][1], ab[0][2], ab[0][3], (a_ldm0[0] + a_stg_off) ^ kXor);
-    moe_ldmatrix_x4_addr(ab[1][0], ab[1][1], ab[1][2], ab[1][3], (a_ldm0[1] + a_stg_off) ^ kXor);
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
+      if (w_mi_mask & (1u << mi)) {
+        uint32_t ab[4];
+        moe_ldmatrix_x4_addr(ab[0], ab[1], ab[2], ab[3], (a_ldm0[mi] + a_stg_off) ^ kXor);
 #pragma unroll
-      for (int p = 0; p < 2; ++p) {
-        if constexpr (kZero) {
-          moe_mma_m16n8k32_s8_zero(
-              acc_i[mi][2 * p + 0][0], acc_i[mi][2 * p + 0][1],
-              acc_i[mi][2 * p + 0][2], acc_i[mi][2 * p + 0][3],
-              ab[mi][0], ab[mi][1], ab[mi][2], ab[mi][3], bf[p][0], bf[p][1]);
-          moe_mma_m16n8k32_s8_zero(
-              acc_i[mi][2 * p + 1][0], acc_i[mi][2 * p + 1][1],
-              acc_i[mi][2 * p + 1][2], acc_i[mi][2 * p + 1][3],
-              ab[mi][0], ab[mi][1], ab[mi][2], ab[mi][3], bf[p][2], bf[p][3]);
-        } else {
-          moe_mma_m16n8k32_s8(
-              acc_i[mi][2 * p + 0][0], acc_i[mi][2 * p + 0][1],
-              acc_i[mi][2 * p + 0][2], acc_i[mi][2 * p + 0][3],
-              ab[mi][0], ab[mi][1], ab[mi][2], ab[mi][3], bf[p][0], bf[p][1]);
-          moe_mma_m16n8k32_s8(
-              acc_i[mi][2 * p + 1][0], acc_i[mi][2 * p + 1][1],
-              acc_i[mi][2 * p + 1][2], acc_i[mi][2 * p + 1][3],
-              ab[mi][0], ab[mi][1], ab[mi][2], ab[mi][3], bf[p][2], bf[p][3]);
+        for (int p = 0; p < 2; ++p) {
+          if constexpr (kZero) {
+            moe_mma_m16n8k32_s8_zero(
+                acc_i[mi][2 * p + 0][0], acc_i[mi][2 * p + 0][1],
+                acc_i[mi][2 * p + 0][2], acc_i[mi][2 * p + 0][3],
+                ab[0], ab[1], ab[2], ab[3], bf[p][0], bf[p][1]);
+            moe_mma_m16n8k32_s8_zero(
+                acc_i[mi][2 * p + 1][0], acc_i[mi][2 * p + 1][1],
+                acc_i[mi][2 * p + 1][2], acc_i[mi][2 * p + 1][3],
+                ab[0], ab[1], ab[2], ab[3], bf[p][2], bf[p][3]);
+          } else {
+            moe_mma_m16n8k32_s8(
+                acc_i[mi][2 * p + 0][0], acc_i[mi][2 * p + 0][1],
+                acc_i[mi][2 * p + 0][2], acc_i[mi][2 * p + 0][3],
+                ab[0], ab[1], ab[2], ab[3], bf[p][0], bf[p][1]);
+            moe_mma_m16n8k32_s8(
+                acc_i[mi][2 * p + 1][0], acc_i[mi][2 * p + 1][1],
+                acc_i[mi][2 * p + 1][2], acc_i[mi][2 * p + 1][3],
+                ab[0], ab[1], ab[2], ab[3], bf[p][2], bf[p][3]);
+          }
         }
       }
     }
   };
 
   int total_k64 = num_kb * k64_per_kb;
-  if (total_k64 > 0) {
-    issue_cp_async_A_W(0u, 0u, 0);
-    moe_cp_async_commit();
-    if (total_k64 > 1) {
-      issue_cp_async_A_W(kAStageBytes, kWStageBytes, 1);
-    }
-    moe_cp_async_commit();
+  if (total_k64 <= 0) return;
 
-    moe_cp_async_wait<1>();
-    __syncwarp();
-    decode_W_to_B(0, 0);
-    __syncthreads();
+  issue_cp_async_A_W(0u, 0u, 0);
+  moe_cp_async_commit();
+  if (total_k64 > 1) {
+    issue_cp_async_A_W(kAStageBytes, kWStageBytes, 1);
+  }
+  moe_cp_async_commit();
 
-    uint32_t a_cur_off = 0u, a_nxt_off = kAStageBytes, a_load_off = 2u * kAStageBytes;
+  moe_cp_async_wait<1>();
+  __syncwarp();
+  decode_W_to_B(0, 0);
+  __syncthreads();
 
-    if (k64_per_kb == 2 && num_kb > 1) {
-      for (int kb = 0; kb < num_kb; ++kb) {
-        int step0 = kb << 1;
+  uint32_t a_cur_off = 0u, a_nxt_off = kAStageBytes, a_load_off = 2u * kAStageBytes;
 
-        // ---- step0 (b_cur=0, w_load=0, w_nxt=1, b_nxt=1) ----
-        if (step0 + 2 < total_k64) {
-          issue_cp_async_A_W(a_load_off, 0u, step0 + 2);
-        }
-        moe_cp_async_commit();
+  if (kFastB128 || (k64_per_kb == 2 && num_kb > 1)) {
+    for (int kb = 0; kb < num_kb; ++kb) {
+      int step0 = kb << 1;
 
-        mma_k32(a_cur_off, 0u, std::true_type{}, std::false_type{});
+      // ---- step0 (b_cur=0, w_load=0, w_nxt=1, b_nxt=1) ----
+      if (step0 + 2 < total_k64) {
+        issue_cp_async_A_W(a_load_off, 0u, step0 + 2);
+      }
+      moe_cp_async_commit();
 
-        moe_cp_async_wait<1>();
-        __syncwarp();
-        decode_W_to_B(1, 1);
+      mma_k32(a_cur_off, 0u, std::true_type{}, std::false_type{});
 
-        mma_k32(a_cur_off, 0u, std::false_type{}, std::true_type{});
-        __syncthreads();
+      moe_cp_async_wait<1>();
+      __syncwarp();
+      decode_W_to_B(1, 1);
 
-        uint32_t ta0 = a_cur_off; a_cur_off = a_nxt_off; a_nxt_off = a_load_off; a_load_off = ta0;
+      mma_k32(a_cur_off, 0u, std::false_type{}, std::true_type{});
+      __syncthreads();
 
-        // ---- step1 (b_cur=1, w_load=1, w_nxt=0, b_nxt=0) ----
-        float sc0[2], sc1[2];
+      uint32_t ta0 = a_cur_off; a_cur_off = a_nxt_off; a_nxt_off = a_load_off; a_load_off = ta0;
+
+      // ---- step1 (b_cur=1, w_load=1, w_nxt=0, b_nxt=0) ----
+      float sc0[2] = {0.0f, 0.0f};
+      float sc1[2] = {0.0f, 0.0f};
 #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
+      for (int mi = 0; mi < 2; ++mi) {
+        if (w_mi_mask & (1u << mi)) {
           int ar0 = smem.s_arows[warp_m + mi * 16 + gid];
           int ar1 = smem.s_arows[warp_m + mi * 16 + gid + 8];
-          sc0[mi] = (ar0 >= 0) ? scale[static_cast<int64_t>(ar0) * num_kb + kb] : 0.0f;
-          sc1[mi] = (ar1 >= 0) ? scale[static_cast<int64_t>(ar1) * num_kb + kb] : 0.0f;
+          sc0[mi] = (ar0 >= 0) ? __ldg(scale + static_cast<int64_t>(ar0) * num_kb + kb) : 0.0f;
+          sc1[mi] = (ar1 >= 0) ? __ldg(scale + static_cast<int64_t>(ar1) * num_kb + kb) : 0.0f;
         }
+      }
 
-        if (step0 + 3 < total_k64) {
-          issue_cp_async_A_W(a_load_off, kWStageBytes, step0 + 3);
-        }
-        moe_cp_async_commit();
+      if (step0 + 3 < total_k64) {
+        issue_cp_async_A_W(a_load_off, kWStageBytes, step0 + 3);
+      }
+      moe_cp_async_commit();
 
-        mma_k32(a_cur_off, kBStageBytes, std::false_type{}, std::false_type{});
+      mma_k32(a_cur_off, kBStageBytes, std::false_type{}, std::false_type{});
 
-        if (kb + 1 < num_kb) {
-          moe_cp_async_wait<1>();
-          __syncwarp();
-          decode_W_to_B(0, 0);
-        }
+      if (kb + 1 < num_kb) {
+        moe_cp_async_wait<1>();
+        __syncwarp();
+        decode_W_to_B(0, 0);
+      }
 
-        // k_sub=1 + per-mi interleaved I2F+FFMA flush.
-        {
-          uint32_t bf[2][4], ab[2][4];
-          moe_ldmatrix_x4_addr(bf[0][0], bf[0][1], bf[0][2], bf[0][3], (b_ldm0[0] + kBStageBytes) ^ 32u);
-          moe_ldmatrix_x4_addr(bf[1][0], bf[1][1], bf[1][2], bf[1][3], (b_ldm0[1] + kBStageBytes) ^ 32u);
-          moe_ldmatrix_x4_addr(ab[0][0], ab[0][1], ab[0][2], ab[0][3], (a_ldm0[0] + a_cur_off) ^ 32u);
-          moe_ldmatrix_x4_addr(ab[1][0], ab[1][1], ab[1][2], ab[1][3], (a_ldm0[1] + a_cur_off) ^ 32u);
+      // k_sub=1 + per-mi interleaved I2F+FFMA flush (skipped per empty 16-row slice).
+      if (w_mi_mask != 0u) {
+        uint32_t bf[2][4];
+        moe_ldmatrix_x4_addr(bf[0][0], bf[0][1], bf[0][2], bf[0][3], (b_ldm0[0] + kBStageBytes) ^ 32u);
+        moe_ldmatrix_x4_addr(bf[1][0], bf[1][1], bf[1][2], bf[1][3], (b_ldm0[1] + kBStageBytes) ^ 32u);
 #pragma unroll
-          for (int mi = 0; mi < 2; ++mi) {
+        for (int mi = 0; mi < 2; ++mi) {
+          if (w_mi_mask & (1u << mi)) {
+            uint32_t ab[4];
+            moe_ldmatrix_x4_addr(ab[0], ab[1], ab[2], ab[3], (a_ldm0[mi] + a_cur_off) ^ 32u);
 #pragma unroll
             for (int p = 0; p < 2; ++p) {
               moe_mma_m16n8k32_s8(
                   acc_i[mi][2 * p + 0][0], acc_i[mi][2 * p + 0][1],
                   acc_i[mi][2 * p + 0][2], acc_i[mi][2 * p + 0][3],
-                  ab[mi][0], ab[mi][1], ab[mi][2], ab[mi][3], bf[p][0], bf[p][1]);
+                  ab[0], ab[1], ab[2], ab[3], bf[p][0], bf[p][1]);
               moe_mma_m16n8k32_s8(
                   acc_i[mi][2 * p + 1][0], acc_i[mi][2 * p + 1][1],
                   acc_i[mi][2 * p + 1][2], acc_i[mi][2 * p + 1][3],
-                  ab[mi][0], ab[mi][1], ab[mi][2], ab[mi][3], bf[p][2], bf[p][3]);
+                  ab[0], ab[1], ab[2], ab[3], bf[p][2], bf[p][3]);
             }
 #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
@@ -1703,42 +1670,44 @@ void moe_packed_gemm_mma64x128_kernel(
             }
           }
         }
-        __syncthreads();
-
-        uint32_t ta1 = a_cur_off; a_cur_off = a_nxt_off; a_nxt_off = a_load_off; a_load_off = ta1;
       }
-    } else {
-      int sub_k = 0;
-      int kb = 0;
-      int b_cur = 0;
-      uint32_t b_cur_off = 0u;
-      uint32_t w_load_off = 0u;
+      __syncthreads();
 
-      for (int step = 0; step < total_k64; ++step) {
-        int b_nxt = b_cur ^ 1;
-        if (step + 2 < total_k64) {
-          issue_cp_async_A_W(a_load_off, w_load_off, step + 2);
-        }
-        moe_cp_async_commit();
+      uint32_t ta1 = a_cur_off; a_cur_off = a_nxt_off; a_nxt_off = a_load_off; a_load_off = ta1;
+    }
+  } else if constexpr (!kFastB128) {
+    int sub_k = 0;
+    int kb = 0;
+    int b_cur = 0;
+    uint32_t b_cur_off = 0u;
+    uint32_t w_load_off = 0u;
 
-        mma_k32(a_cur_off, b_cur_off, std::false_type{}, std::false_type{});
+    for (int step = 0; step < total_k64; ++step) {
+      int b_nxt = b_cur ^ 1;
+      if (step + 2 < total_k64) {
+        issue_cp_async_A_W(a_load_off, w_load_off, step + 2);
+      }
+      moe_cp_async_commit();
 
-        if (step + 1 < total_k64) {
-          moe_cp_async_wait<1>();
-          __syncwarp();
-          decode_W_to_B(b_nxt, b_nxt);
-        }
+      mma_k32(a_cur_off, b_cur_off, std::false_type{}, std::false_type{});
 
-        mma_k32(a_cur_off, b_cur_off, std::false_type{}, std::true_type{});
+      if (step + 1 < total_k64) {
+        moe_cp_async_wait<1>();
+        __syncwarp();
+        decode_W_to_B(b_nxt, b_nxt);
+      }
 
-        ++sub_k;
-        if (sub_k == k64_per_kb) {
+      mma_k32(a_cur_off, b_cur_off, std::false_type{}, std::true_type{});
+
+      ++sub_k;
+      if (sub_k == k64_per_kb) {
 #pragma unroll
-          for (int mi = 0; mi < 2; ++mi) {
+        for (int mi = 0; mi < 2; ++mi) {
+          if (w_mi_mask & (1u << mi)) {
             int ar0 = smem.s_arows[warp_m + mi * 16 + gid];
             int ar1 = smem.s_arows[warp_m + mi * 16 + gid + 8];
-            float sc0 = (ar0 >= 0) ? scale[static_cast<int64_t>(ar0) * num_kb + kb] : 0.0f;
-            float sc1 = (ar1 >= 0) ? scale[static_cast<int64_t>(ar1) * num_kb + kb] : 0.0f;
+            float sc0 = (ar0 >= 0) ? __ldg(scale + static_cast<int64_t>(ar0) * num_kb + kb) : 0.0f;
+            float sc1 = (ar1 >= 0) ? __ldg(scale + static_cast<int64_t>(ar1) * num_kb + kb) : 0.0f;
 #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
               acc_f[mi][ni][0] = fmaf(static_cast<float>(acc_i[mi][ni][0]), sc0, acc_f[mi][ni][0]);
@@ -1748,19 +1717,48 @@ void moe_packed_gemm_mma64x128_kernel(
               acc_i[mi][ni][0] = acc_i[mi][ni][1] = acc_i[mi][ni][2] = acc_i[mi][ni][3] = 0;
             }
           }
-          sub_k = 0;
-          ++kb;
         }
-        __syncthreads();
-
-        uint32_t ta = a_cur_off; a_cur_off = a_nxt_off; a_nxt_off = a_load_off; a_load_off = ta;
-        b_cur = b_nxt;
-        b_cur_off ^= kBStageBytes;
-        w_load_off ^= kWStageBytes;
+        sub_k = 0;
+        ++kb;
       }
+      __syncthreads();
+
+      uint32_t ta = a_cur_off; a_cur_off = a_nxt_off; a_nxt_off = a_load_off; a_load_off = ta;
+      b_cur = b_nxt;
+      b_cur_off ^= kBStageBytes;
+      w_load_off ^= kWStageBytes;
     }
-    moe_cp_async_wait<0>();
   }
+  moe_cp_async_wait<0>();
+}
+
+template <int kWPad>
+__device__ __forceinline__ void mma64x128_v3_epilogue(
+    MoeMmaSmemV3<kWPad>& smem,
+    const float acc_f[2][4][4],
+    const float* __restrict__ exp_srow,
+    const float* __restrict__ s_tok,
+    const float* __restrict__ topk_weights,
+    void* __restrict__ out_ptr,
+    int out_dtype_code,
+    int block_n,
+    int warp_id,
+    int warp_m,
+    int warp_n,
+    int lane,
+    int gid,
+    int tid4,
+    int N,
+    float unit,
+    float centre_eff,
+    uint32_t w_mi_mask) {
+  bool use_bf16_coal =
+      (out_dtype_code == 1) && ((reinterpret_cast<uintptr_t>(out_ptr) & 15u) == 0u) && ((N & 7) == 0);
+  if (use_bf16_coal) {
+    // Unconditional CTA barrier before overlaying u.epi_b16 over u.pipe.
+    __syncthreads();
+  }
+  if (w_mi_mask == 0u) return;
 
   float rs0[4], rs1[4];
 #pragma unroll
@@ -1776,58 +1774,413 @@ void moe_packed_gemm_mma64x128_kernel(
     }
   }
 
-#pragma unroll
-  for (int mi = 0; mi < 2; ++mi) {
-    int lm0 = warp_m + mi * 16 + gid;
-    int lm1 = lm0 + 8;
-    int slot0 = smem.s_slots[lm0];
-    int slot1 = smem.s_slots[lm1];
-    int ar0 = smem.s_arows[lm0];
-    int ar1 = smem.s_arows[lm1];
-    float st0 = (ar0 >= 0) ? s_tok[ar0] : 0.0f;
-    float st1 = (ar1 >= 0) ? s_tok[ar1] : 0.0f;
-    float tw0 = (slot0 >= 0 && topk_weights != nullptr) ? topk_weights[slot0] : 1.0f;
-    float tw1 = (slot1 >= 0 && topk_weights != nullptr) ? topk_weights[slot1] : 1.0f;
+  if (use_bf16_coal) {
+    auto* out_bf16 = reinterpret_cast<__nv_bfloat16*>(out_ptr);
+    int r_sub = lane >> 2;  // 0..7
+    int c_vec = lane & 3;   // 0..3
+    int gn_vec = block_n + warp_n + (c_vec << 3);
 
 #pragma unroll
-    for (int ni = 0; ni < 4; ++ni) {
-      int gn0 = block_n + warp_n + (ni << 3) + (tid4 << 1);
-      if (gn0 < N) {
-        if (slot0 >= 0) {
-          float v0 = tw0 * rs0[ni] * fmaf(-T::kCentreEff, st0, acc_f[mi][ni][0]);
-          float v1 = tw0 * rs1[ni] * fmaf(-T::kCentreEff, st0, acc_f[mi][ni][1]);
-          store_moe_pair_dyn(out_ptr, out_dtype_code, static_cast<int64_t>(slot0) * N + gn0, v0, v1);
+    for (int mi = 0; mi < 2; ++mi) {
+      if (w_mi_mask & (1u << mi)) {
+        int lm0 = warp_m + mi * 16 + gid;
+        int lm1 = lm0 + 8;
+        int slot0 = smem.s_slots[lm0];
+        int slot1 = smem.s_slots[lm1];
+        int ar0 = smem.s_arows[lm0];
+        int ar1 = smem.s_arows[lm1];
+        float st0 = (ar0 >= 0) ? s_tok[ar0] : 0.0f;
+        float st1 = (ar1 >= 0) ? s_tok[ar1] : 0.0f;
+        float tw0 = (slot0 >= 0 && topk_weights != nullptr) ? topk_weights[slot0] : 1.0f;
+        float tw1 = (slot1 >= 0 && topk_weights != nullptr) ? topk_weights[slot1] : 1.0f;
+
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+          int c_col = (ni << 3) + (tid4 << 1);
+          __nv_bfloat162 b01 = __floats2bfloat162_rn(
+              tw0 * rs0[ni] * fmaf(-centre_eff, st0, acc_f[mi][ni][0]),
+              tw0 * rs1[ni] * fmaf(-centre_eff, st0, acc_f[mi][ni][1]));
+          __nv_bfloat162 b23 = __floats2bfloat162_rn(
+              tw1 * rs0[ni] * fmaf(-centre_eff, st1, acc_f[mi][ni][2]),
+              tw1 * rs1[ni] * fmaf(-centre_eff, st1, acc_f[mi][ni][3]));
+          *reinterpret_cast<uint32_t*>(&smem.u.epi_b16[warp_id][gid][c_col]) =
+              *reinterpret_cast<const uint32_t*>(&b01);
+          *reinterpret_cast<uint32_t*>(&smem.u.epi_b16[warp_id][gid + 8][c_col]) =
+              *reinterpret_cast<const uint32_t*>(&b23);
         }
-        if (slot1 >= 0) {
-          float v2 = tw1 * rs0[ni] * fmaf(-T::kCentreEff, st1, acc_f[mi][ni][2]);
-          float v3 = tw1 * rs1[ni] * fmaf(-T::kCentreEff, st1, acc_f[mi][ni][3]);
-          store_moe_pair_dyn(out_ptr, out_dtype_code, static_cast<int64_t>(slot1) * N + gn0, v2, v3);
+        __syncwarp();
+
+        if (gn_vec < N) {
+#pragma unroll
+          for (int ch = 0; ch < 2; ++ch) {
+            int r_loc = (ch << 3) + r_sub;
+            int slot = smem.s_slots[warp_m + mi * 16 + r_loc];
+            if (slot >= 0) {
+              *reinterpret_cast<uint4*>(out_bf16 + static_cast<int64_t>(slot) * N + gn_vec) =
+                  *reinterpret_cast<const uint4*>(&smem.u.epi_b16[warp_id][r_loc][c_vec << 3]);
+            }
+          }
+        }
+        __syncwarp();
+      }
+    }
+    return;
+  }
+
+#pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {
+    if (w_mi_mask & (1u << mi)) {
+      int lm0 = warp_m + mi * 16 + gid;
+      int lm1 = lm0 + 8;
+      int slot0 = smem.s_slots[lm0];
+      int slot1 = smem.s_slots[lm1];
+      int ar0 = smem.s_arows[lm0];
+      int ar1 = smem.s_arows[lm1];
+      float st0 = (ar0 >= 0) ? s_tok[ar0] : 0.0f;
+      float st1 = (ar1 >= 0) ? s_tok[ar1] : 0.0f;
+      float tw0 = (slot0 >= 0 && topk_weights != nullptr) ? topk_weights[slot0] : 1.0f;
+      float tw1 = (slot1 >= 0 && topk_weights != nullptr) ? topk_weights[slot1] : 1.0f;
+
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        int gn0 = block_n + warp_n + (ni << 3) + (tid4 << 1);
+        if (gn0 < N) {
+          if (slot0 >= 0) {
+            float v0 = tw0 * rs0[ni] * fmaf(-centre_eff, st0, acc_f[mi][ni][0]);
+            float v1 = tw0 * rs1[ni] * fmaf(-centre_eff, st0, acc_f[mi][ni][1]);
+            store_moe_pair_dyn(out_ptr, out_dtype_code, static_cast<int64_t>(slot0) * N + gn0, v0, v1);
+          }
+          if (slot1 >= 0) {
+            float v2 = tw1 * rs0[ni] * fmaf(-centre_eff, st1, acc_f[mi][ni][2]);
+            float v3 = tw1 * rs1[ni] * fmaf(-centre_eff, st1, acc_f[mi][ni][3]);
+            store_moe_pair_dyn(out_ptr, out_dtype_code, static_cast<int64_t>(slot1) * N + gn0, v2, v3);
+          }
         }
       }
     }
   }
 }
 
+template <int CodeId>
+__global__ __launch_bounds__(256, (CodeId == FQ4P5 || CodeId == FQ5P5) ? 1 : 2)
+void moe_packed_gemm_mma64x128_kernel(
+    const int8_t* __restrict__ a_i8,
+    const float* __restrict__ scale,
+    const float* __restrict__ s_tok,
+    const uint32_t* __restrict__ streams,
+    const int64_t* __restrict__ expert_stream_offsets,
+    const int32_t* __restrict__ expert_code_ids,
+    const float* __restrict__ s_row,
+    const int32_t* __restrict__ sorted_token_ids,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ num_tokens_post_padded,
+    const float* __restrict__ topk_weights,
+    void* __restrict__ out_ptr,
+    int out_dtype_code,
+    int E,
+    int N,
+    int K,
+    int num_kb,
+    int k64_per_kb,
+    int num_valid_slots,
+    int a_row_div,
+    int num_blocks_max,
+    float unit) {
+  using T = FitqCodeTraits<CodeId>;
+  constexpr int kWPad = (T::kW <= 16) ? 16 : ((T::kW + 3) & ~3);
+
+  int bid_n = static_cast<int>(blockIdx.x);
+  int bid_m = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
+  if (bid_m >= num_blocks_max) return;
+  if (bid_m * 64 >= num_tokens_post_padded[0]) return;
+
+  int expert_id = expert_ids[bid_m];
+  if (expert_id < 0 || expert_id >= E) return;
+  if (expert_code_ids != nullptr && expert_code_ids[expert_id] != CodeId) return;
+
+  constexpr int kBM = 64;
+  constexpr int kBN = 128;
+
+  __shared__ MoeMmaSmemV3<kWPad> smem;
+  static_assert((sizeof(smem.u.pipe.A[0]) % 64u) == 0u &&
+                    (sizeof(smem.u.pipe.A) % 64u) == 0u &&
+                    (sizeof(smem.u.pipe.B[0]) % 64u) == 0u,
+                "MoeMmaSmemV3 A/B stages must be 64B-aligned for ^32u XOR trick");
+
+  int tid = threadIdx.x;   // 0..255
+  int warp_id = tid >> 5;  // 0..7
+  int lane = tid & 31;     // 0..31
+  int gid = lane >> 2;     // 0..7
+  int tid4 = lane & 3;     // 0..3
+
+  if (tid < kBM) {
+    int32_t slot = sorted_token_ids[bid_m * kBM + tid];
+    bool ok = (slot >= 0 && slot < num_valid_slots);
+    smem.s_slots[tid] = ok ? slot : -1;
+    smem.s_arows[tid] = ok ? ((a_row_div > 1) ? (slot / a_row_div) : slot) : -1;
+    unsigned bm = __ballot_sync(0xFFFFFFFFu, ok);
+    if (tid == 0) {
+      smem.s_mi_mask_lo = ((bm & 0xFFFFu) ? 1u : 0u) | ((bm & 0xFFFF0000u) ? 2u : 0u);
+    } else if (tid == 32) {
+      smem.s_mi_mask_hi = ((bm & 0xFFFFu) ? 1u : 0u) | ((bm & 0xFFFF0000u) ? 2u : 0u);
+    }
+  }
+  __syncthreads();
+  if ((smem.s_mi_mask_lo | smem.s_mi_mask_hi) == 0u) return;
+  uint32_t w_mi_mask = ((warp_id >> 2) == 0) ? smem.s_mi_mask_lo : smem.s_mi_mask_hi;
+
+  int block_n = bid_n * kBN;
+  int nt_base = block_n >> 4;
+  int num_nt = N >> 4;
+  int warp_m = (warp_id >> 2) * 32;
+  int warp_n = (warp_id & 3) * 32;
+
+  int64_t num_kt = K >> 4;
+  int64_t kt_stride = static_cast<int64_t>(num_nt) * T::kW;
+  const uint32_t* exp_streams =
+      (expert_stream_offsets != nullptr)
+          ? (streams + expert_stream_offsets[expert_id])
+          : (streams + static_cast<int64_t>(expert_id) * num_kt * kt_stride);
+  const float* exp_srow = s_row + static_cast<int64_t>(expert_id) * N;
+
+  int am = tid >> 2;
+  int ac = tid & 3;
+  int arow_cp = smem.s_arows[am];
+  uint32_t a_cp_smem0 = static_cast<uint32_t>(
+      __cvta_generic_to_shared(&smem.u.pipe.A[0][am][moe_swz16(am, ac)]));
+  const int8_t* a_cp_gmem0 =
+      (arow_cp >= 0) ? (a_i8 + static_cast<int64_t>(arow_cp) * K + (ac << 4)) : a_i8;
+  int a_cp_bytes = (arow_cp >= 0) ? 16 : 0;
+
+  int my_nt = nt_base + warp_id;
+  bool nt_valid = (my_nt < num_nt);
+
+  uint32_t a_ldm0[2];
+#pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {
+    int a_r = warp_m + mi * 16 + (lane & 15);
+    int c0 = lane >> 4;
+    a_ldm0[mi] = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&smem.u.pipe.A[0][a_r][moe_swz16(a_r, c0)]));
+  }
+  uint32_t b_ldm0[2];
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    int b_r = warp_n + p * 16 + ((lane >> 4) << 3) + (lane & 7);
+    int c_half = (lane >> 3) & 1;
+    b_ldm0[p] = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&smem.u.pipe.B[0][b_r][moe_swz16(b_r, c_half)]));
+  }
+
+  int half_id = lane >> 4;
+  int tile_r = lane & 15;
+  int bn_row = (warp_id << 4) + tile_r;
+  int b_swz_0 = moe_swz16(bn_row, half_id);
+  int b_swz_1 = moe_swz16(bn_row, 2 + half_id);
+
+  float acc_f[2][4][4];
+#pragma unroll
+  for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      acc_f[mi][ni][0] = acc_f[mi][ni][1] = acc_f[mi][ni][2] = acc_f[mi][ni][3] = 0.0f;
+    }
+
+  mma64x128_v3_kloop<CodeId, kWPad, false>(
+      smem, a_i8, scale, exp_streams, acc_f,
+      a_cp_smem0, a_cp_gmem0, a_cp_bytes, a_ldm0, b_ldm0,
+      warp_id, warp_m, lane, gid, half_id, tile_r, bn_row, b_swz_0, b_swz_1,
+      my_nt, nt_valid, num_nt, num_kb, k64_per_kb, w_mi_mask);
+
+  mma64x128_v3_epilogue<kWPad>(
+      smem, acc_f, exp_srow, s_tok, topk_weights, out_ptr, out_dtype_code,
+      block_n, warp_id, warp_m, warp_n, lane, gid, tid4, N, unit, T::kCentreEff, w_mi_mask);
+}
+
+template <int BandId>
+__global__ __launch_bounds__(256, (BandId == BAND_HI3) ? 1 : 2)
+void moe_packed_gemm_mma64x128_mixed_band_kernel(
+    const int8_t* __restrict__ a_i8,
+    const float* __restrict__ scale,
+    const float* __restrict__ s_tok,
+    const uint32_t* __restrict__ streams_flat,
+    const int64_t* __restrict__ expert_stream_offsets,
+    const int32_t* __restrict__ expert_code_ids,
+    const float* __restrict__ s_row,
+    const int32_t* __restrict__ sorted_token_ids,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ num_tokens_post_padded,
+    const float* __restrict__ topk_weights,
+    void* __restrict__ out_ptr,
+    int out_dtype_code,
+    int E,
+    int N,
+    int K,
+    int num_kb,
+    int num_valid_slots,
+    int a_row_div,
+    int num_blocks_max,
+    FitqCodeUnits units) {
+  constexpr int kWPad = moe_band_max_wpad<BandId>();
+
+  int bid_n = static_cast<int>(blockIdx.x);
+  int bid_m = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
+  if (bid_m >= num_blocks_max) return;
+  if (bid_m * 64 >= num_tokens_post_padded[0]) return;
+
+  int expert_id = expert_ids[bid_m];
+  if (expert_id < 0 || expert_id >= E) return;
+  int cid = expert_code_ids[expert_id];
+  if (cid < 0 || cid >= 15 || ((moe_band_mask<BandId>() & (1u << cid)) == 0u)) return;
+
+  constexpr int kBM = 64;
+  constexpr int kBN = 128;
+
+  __shared__ MoeMmaSmemV3<kWPad> smem;
+  int tid = threadIdx.x;   // 0..255
+  int warp_id = tid >> 5;  // 0..7
+  int lane = tid & 31;     // 0..31
+  int gid = lane >> 2;     // 0..7
+  int tid4 = lane & 3;     // 0..3
+
+  if (tid < kBM) {
+    int32_t slot = sorted_token_ids[bid_m * kBM + tid];
+    bool ok = (slot >= 0 && slot < num_valid_slots);
+    smem.s_slots[tid] = ok ? slot : -1;
+    smem.s_arows[tid] = ok ? ((a_row_div > 1) ? (slot / a_row_div) : slot) : -1;
+    unsigned bm = __ballot_sync(0xFFFFFFFFu, ok);
+    if (tid == 0) {
+      smem.s_mi_mask_lo = ((bm & 0xFFFFu) ? 1u : 0u) | ((bm & 0xFFFF0000u) ? 2u : 0u);
+    } else if (tid == 32) {
+      smem.s_mi_mask_hi = ((bm & 0xFFFFu) ? 1u : 0u) | ((bm & 0xFFFF0000u) ? 2u : 0u);
+    }
+  }
+  __syncthreads();
+  if ((smem.s_mi_mask_lo | smem.s_mi_mask_hi) == 0u) return;
+  uint32_t w_mi_mask = ((warp_id >> 2) == 0) ? smem.s_mi_mask_lo : smem.s_mi_mask_hi;
+
+  int block_n = bid_n * kBN;
+  int nt_base = block_n >> 4;
+  int num_nt = N >> 4;
+  int warp_m = (warp_id >> 2) * 32;
+  int warp_n = (warp_id & 3) * 32;
+
+  const uint32_t* exp_streams = streams_flat + expert_stream_offsets[expert_id];
+  const float* exp_srow = s_row + static_cast<int64_t>(expert_id) * N;
+
+  int am = tid >> 2;
+  int ac = tid & 3;
+  int arow_cp = smem.s_arows[am];
+  uint32_t a_cp_smem0 = static_cast<uint32_t>(
+      __cvta_generic_to_shared(&smem.u.pipe.A[0][am][moe_swz16(am, ac)]));
+  const int8_t* a_cp_gmem0 =
+      (arow_cp >= 0) ? (a_i8 + static_cast<int64_t>(arow_cp) * K + (ac << 4)) : a_i8;
+  int a_cp_bytes = (arow_cp >= 0) ? 16 : 0;
+
+  int my_nt = nt_base + warp_id;
+  bool nt_valid = (my_nt < num_nt);
+
+  uint32_t a_ldm0[2];
+#pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {
+    int a_r = warp_m + mi * 16 + (lane & 15);
+    int c0 = lane >> 4;
+    a_ldm0[mi] = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&smem.u.pipe.A[0][a_r][moe_swz16(a_r, c0)]));
+  }
+  uint32_t b_ldm0[2];
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    int b_r = warp_n + p * 16 + ((lane >> 4) << 3) + (lane & 7);
+    int c_half = (lane >> 3) & 1;
+    b_ldm0[p] = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&smem.u.pipe.B[0][b_r][moe_swz16(b_r, c_half)]));
+  }
+
+  int half_id = lane >> 4;
+  int tile_r = lane & 15;
+  int bn_row = (warp_id << 4) + tile_r;
+  int b_swz_0 = moe_swz16(bn_row, half_id);
+  int b_swz_1 = moe_swz16(bn_row, 2 + half_id);
+
+  float acc_f[2][4][4];
+#pragma unroll
+  for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      acc_f[mi][ni][0] = acc_f[mi][ni][1] = acc_f[mi][ni][2] = acc_f[mi][ni][3] = 0.0f;
+    }
+
+  float centre_eff = 0.0f;
+  float code_unit = 0.0f;
+
+#define FITQ_MMA64V3_CASE(CODE_ID)                                                    \
+  case CODE_ID:                                                                       \
+    centre_eff = FitqCodeTraits<CODE_ID>::kCentreEff;                                 \
+    code_unit = units.u[CODE_ID];                                                     \
+    mma64x128_v3_kloop<CODE_ID, kWPad, true>(                                         \
+        smem, a_i8, scale, exp_streams, acc_f,                                        \
+        a_cp_smem0, a_cp_gmem0, a_cp_bytes, a_ldm0, b_ldm0,                           \
+        warp_id, warp_m, lane, gid, half_id, tile_r, bn_row, b_swz_0, b_swz_1,        \
+        my_nt, nt_valid, num_nt, num_kb, 2, w_mi_mask);                               \
+    break
+
+  if constexpr (BandId == BAND_MID2) {
+    switch (cid) {
+      FITQ_MMA64V3_CASE(FQ2P5);
+      FITQ_MMA64V3_CASE(FQ3);
+      default: return;
+    }
+  } else if constexpr (BandId == BAND_MID3) {
+    switch (cid) {
+      FITQ_MMA64V3_CASE(FQ2P5);
+      FITQ_MMA64V3_CASE(FQ3);
+      FITQ_MMA64V3_CASE(FQ3P5);
+      default: return;
+    }
+  } else if constexpr (BandId == BAND_CORE4) {
+    switch (cid) {
+      FITQ_MMA64V3_CASE(FQ2);
+      FITQ_MMA64V3_CASE(FQ3);
+      FITQ_MMA64V3_CASE(FQ3P5);
+      FITQ_MMA64V3_CASE(FQ4);
+      default: return;
+    }
+  } else {  // BAND_HI3
+    switch (cid) {
+      FITQ_MMA64V3_CASE(FQ3P5);
+      FITQ_MMA64V3_CASE(FQ4);
+      FITQ_MMA64V3_CASE(FQ4P5);
+      default: return;
+    }
+  }
+
+#undef FITQ_MMA64V3_CASE
+
+  mma64x128_v3_epilogue<kWPad>(
+      smem, acc_f, exp_srow, s_tok, topk_weights, out_ptr, out_dtype_code,
+      block_n, warp_id, warp_m, warp_n, lane, gid, tid4, N, code_unit, centre_eff, w_mi_mask);
+}
+
 // ============================================================================
-// 2b. Small-M MoE INT8 Tensor Core MMA Kernel V5 (BM=16, BN=128, BK=128, 4W=128T):
-//     Zero-smem.W Direct-LDG with 2-stage register prefetch, warp-private k32
-//     smem.B (moe_swz2 bank-conflict-free, __syncwarp()-only weight handoff),
-//     2-stage full-128T cp.async.cg BK=128 A (8,320 B SMEM -> 1 barrier/kb, 5 CTAs/SM),
-//     plus single-launch fused mixed-code bands sharing prologue, SMEM, and epilogue.
+// 2b. Small-M MoE INT8 Tensor Core MMA Kernel V4 (BM=16, BN=128, BK=128, 4W=128T):
+//     Zero-smem.W Direct-LDG with 2-stage register prefetch, 1-stage warp-private k32
+//     smem.B (moe_swz2 bank-conflict-free, 8,320 B SMEM -> guaranteed 5 CTAs/SM + max L1),
+//     2-stage full-128T cp.async.cg BK=128 A (1 barrier/kb),
+//     plus single-launch fused mixed-code bands with kFastB128 DCE.
 // ============================================================================
 struct alignas(128) MoeMma16SmemV4 {
-  uint4 A[2][16][8];   // 4,096 B (offset 0, 128B aligned, BK=128 moe_swz8)
-  uint4 B[4][32][2];   // 4,096 B (offset 4,096, warp-private k32, moe_swz2)
-  int32_t s_slots[16]; //    64 B
-  int32_t s_arows[16]; //    64 B
+  uint4 A[2][16][8];      // 4,096 B (offset 0, 128B aligned, BK=128 moe_swz8)
+  uint4 B[4][32][2];      // 4,096 B (offset 4,096, 1-stage warp-private k32, moe_swz2)
+  int32_t s_slots[16];    //    64 B
+  int32_t s_arows[16];    //    64 B
 };
 
 static_assert(sizeof(MoeMma16SmemV4) == 8320u &&
-                  (sizeof(MoeMma16SmemV4::A[0]) % 128u) == 0u &&
-                  (sizeof(MoeMma16SmemV4::A) % 128u) == 0u,
+                  (sizeof(MoeMma16SmemV4::A[0]) % 128u) == 0u,
               "MoeMma16SmemV4 must be 8,320 B with 128B-aligned A stages");
 
-template <int CodeId>
+template <int CodeId, bool kFastB128 = false>
 __device__ __forceinline__ void mma16x128_v4_kloop(
     MoeMma16SmemV4& smem,
     const int8_t* __restrict__ a_i8,
@@ -1893,6 +2246,10 @@ __device__ __forceinline__ void mma16x128_v4_kloop(
       }
     }
 
+    // Hoist ldmatrix A before STS.128 to overlap ~25-cycle LDS latency with B decode.
+    uint32_t ab[4];
+    moe_ldmatrix_x4_addr(ab[0], ab[1], ab[2], ab[3], a_addr);
+
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
       uint4 out_b;
@@ -1910,9 +2267,7 @@ __device__ __forceinline__ void mma16x128_v4_kloop(
     uint32_t bf[2][4];
     moe_ldmatrix_x4_addr(bf[0][0], bf[0][1], bf[0][2], bf[0][3], b_ldm[0]);
     moe_ldmatrix_x4_addr(bf[1][0], bf[1][1], bf[1][2], bf[1][3], b_ldm[1]);
-    __syncwarp();  // Close WAR on single-buffered warp-private smem.B before next k32 write.
-    uint32_t ab[4];
-    moe_ldmatrix_x4_addr(ab[0], ab[1], ab[2], ab[3], a_addr);
+    __syncwarp();
 
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
@@ -1943,7 +2298,7 @@ __device__ __forceinline__ void mma16x128_v4_kloop(
     }
   };
 
-  if (k64_per_kb == 2) {
+  if (kFastB128 || k64_per_kb == 2) {
     // Standard Block-128 fast path: 2-stage BK=128 A (all 128T active, 1 __syncthreads()/kb).
     issue_cp_async_A128(0u, 0);
     moe_cp_async_commit();
@@ -1992,7 +2347,7 @@ __device__ __forceinline__ void mma16x128_v4_kloop(
         a_cur_off ^= kAStageBytes;
       }
     }
-  } else {
+  } else if constexpr (!kFastB128) {
     // General a8_block_size fallback (k64_per_kb != 2): loads BK=64 into cols 0..3 with moe_swz8.
     bool a_thread = (tid < 64);
     int am64 = tid >> 2;
@@ -2139,7 +2494,7 @@ __device__ __forceinline__ void mma16x128_v4_epilogue(
 }
 
 template <int CodeId>
-__global__ __launch_bounds__(128, (CodeId == FQ5P5) ? 2 : 5)
+__global__ __launch_bounds__(128, (CodeId == FQ5P5) ? 2 : ((CodeId == FQ5) ? 4 : 5))
 void moe_packed_gemm_mma16x128_kernel(
     const int8_t* __restrict__ a_i8,
     const float* __restrict__ scale,
@@ -2163,14 +2518,23 @@ void moe_packed_gemm_mma16x128_kernel(
     int a_row_div,
     int num_blocks_max,
     float unit,
-    int min_valid_slots) {
+    int min_valid_slots,
+    const int32_t* __restrict__ block_map = nullptr,
+    const int32_t* __restrict__ num_mapped_blocks = nullptr) {
   using T = FitqCodeTraits<CodeId>;
 
   int bid_n = static_cast<int>(blockIdx.x);
-  int bid_m = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
-  if (bid_m >= num_blocks_max) return;
+  int bid_idx = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
+  if (bid_idx >= num_blocks_max) return;
 
-  if (bid_m * 16 >= num_tokens_post_padded[0]) return;
+  int bid_m;
+  if (block_map != nullptr) {
+    if (bid_idx >= num_mapped_blocks[0]) return;
+    bid_m = block_map[bid_idx];
+  } else {
+    bid_m = bid_idx;
+    if (bid_m * 16 >= num_tokens_post_padded[0]) return;
+  }
   int expert_id = expert_ids[bid_m];
   if (expert_id < 0 || expert_id >= E) return;
   if (expert_code_ids != nullptr && expert_code_ids[expert_id] != CodeId) return;
@@ -2191,9 +2555,12 @@ void moe_packed_gemm_mma16x128_kernel(
     int32_t slot = sorted_token_ids[bid_m * kBM + tid];
     bool ok = (slot >= 0 && slot < num_valid_slots);
     unsigned mask = __ballot_sync(0x0000FFFFu, ok);
-    if (tid == 0) s_valid_cnt = __popc(mask);
-    smem.s_slots[tid] = ok ? slot : -1;
-    smem.s_arows[tid] = ok ? ((a_row_div > 1) ? (slot / a_row_div) : slot) : -1;
+    int vcnt = __popc(mask);
+    if (tid == 0) s_valid_cnt = vcnt;
+    if (vcnt >= min_valid_slots) {
+      smem.s_slots[tid] = ok ? slot : -1;
+      smem.s_arows[tid] = ok ? ((a_row_div > 1) ? (slot / a_row_div) : slot) : -1;
+    }
   }
   __syncthreads();
   if (s_valid_cnt < min_valid_slots) return;
@@ -2244,7 +2611,7 @@ void moe_packed_gemm_mma16x128_kernel(
     acc_f[ni][0] = acc_f[ni][1] = acc_f[ni][2] = acc_f[ni][3] = 0.0f;
   }
 
-  mma16x128_v4_kloop<CodeId>(
+  mma16x128_v4_kloop<CodeId, false>(
       smem, a_i8, scale, exp_streams, acc_f,
       tid, a128_cp_smem0, a128_cp_gmem0, a128_cp_bytes, a_ldm0, b_ldm,
       warp_id, half_id, tile_r, b_swz, nt_base, num_nt,
@@ -2280,12 +2647,21 @@ void moe_packed_gemm_mma16x128_mixed_band_kernel(
     int a_row_div,
     int num_blocks_max,
     FitqCodeUnits units,
-    int min_valid_slots) {
+    int min_valid_slots,
+    const int32_t* __restrict__ block_map = nullptr,
+    const int32_t* __restrict__ num_mapped_blocks = nullptr) {
   int bid_n = static_cast<int>(blockIdx.x);
-  int bid_m = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
-  if (bid_m >= num_blocks_max) return;
+  int bid_idx = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
+  if (bid_idx >= num_blocks_max) return;
 
-  if (bid_m * 16 >= num_tokens_post_padded[0]) return;
+  int bid_m;
+  if (block_map != nullptr) {
+    if (bid_idx >= num_mapped_blocks[0]) return;
+    bid_m = block_map[bid_idx];
+  } else {
+    bid_m = bid_idx;
+    if (bid_m * 16 >= num_tokens_post_padded[0]) return;
+  }
   int expert_id = expert_ids[bid_m];
   if (expert_id < 0 || expert_id >= E) return;
 
@@ -2308,9 +2684,12 @@ void moe_packed_gemm_mma16x128_mixed_band_kernel(
     int32_t slot = sorted_token_ids[bid_m * kBM + tid];
     bool ok = (slot >= 0 && slot < num_valid_slots);
     unsigned mask = __ballot_sync(0x0000FFFFu, ok);
-    if (tid == 0) s_valid_cnt = __popc(mask);
-    smem.s_slots[tid] = ok ? slot : -1;
-    smem.s_arows[tid] = ok ? ((a_row_div > 1) ? (slot / a_row_div) : slot) : -1;
+    int vcnt = __popc(mask);
+    if (tid == 0) s_valid_cnt = vcnt;
+    if (vcnt >= min_valid_slots) {
+      smem.s_slots[tid] = ok ? slot : -1;
+      smem.s_arows[tid] = ok ? ((a_row_div > 1) ? (slot / a_row_div) : slot) : -1;
+    }
   }
   __syncthreads();
   if (s_valid_cnt < min_valid_slots) return;
@@ -2363,7 +2742,7 @@ void moe_packed_gemm_mma16x128_mixed_band_kernel(
   case CODE_ID:                                                                     \
     centre_eff = FitqCodeTraits<CODE_ID>::kCentreEff;                               \
     code_unit = units.u[CODE_ID];                                                   \
-    mma16x128_v4_kloop<CODE_ID>(                                                    \
+    mma16x128_v4_kloop<CODE_ID, true>(                                              \
         smem, a_i8, scale, exp_streams, acc_f,                                      \
         tid, a128_cp_smem0, a128_cp_gmem0, a128_cp_bytes, a_ldm0, b_ldm,            \
         warp_id, half_id, tile_r, b_swz, nt_base, num_nt,                           \
@@ -2433,9 +2812,12 @@ static_assert(sizeof(MoeMma16x32Split4Smem) == 12416u &&
               "MoeMma16x32Split4Smem invariant violated");
 
 bool use_mma16x32_split4(
-    int64_t K, int num_kb, int k64_per_kb, int64_t grid_blocks, int sm_count) {
-  return (k64_per_kb == 2) && (num_kb >= 4) && (K >= 2048) &&
-         (grid_blocks <= static_cast<int64_t>(sm_count) * 3);
+    int64_t K, int num_kb, int k64_per_kb, int64_t grid_blocks, int sm_count,
+    bool has_compacted = false, int64_t dense_grid_blocks = 0) {
+  if (k64_per_kb != 2 || grid_blocks > static_cast<int64_t>(sm_count) * 3) return false;
+  if (num_kb >= 4 && K >= 2048) return true;
+  if (has_compacted && num_kb >= 8 && K >= 1024 && dense_grid_blocks <= 32) return true;
+  return false;
 }
 
 bool use_moe_hybrid16(int num_kb, int k64_per_kb, int64_t grid_blocks, int sm_count) {
@@ -2706,14 +3088,23 @@ void moe_packed_gemm_mma16x32_split4_kernel(
     int a_row_div,
     int num_blocks_max,
     float unit,
-    int min_valid_slots) {
+    int min_valid_slots,
+    const int32_t* __restrict__ block_map = nullptr,
+    const int32_t* __restrict__ num_mapped_blocks = nullptr) {
   using T = FitqCodeTraits<CodeId>;
 
   int bid_n = static_cast<int>(blockIdx.x);
-  int bid_m = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
-  if (bid_m >= num_blocks_max) return;
+  int bid_idx = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
+  if (bid_idx >= num_blocks_max) return;
 
-  if (bid_m * 16 >= num_tokens_post_padded[0]) return;
+  int bid_m;
+  if (block_map != nullptr) {
+    if (bid_idx >= num_mapped_blocks[0]) return;
+    bid_m = block_map[bid_idx];
+  } else {
+    bid_m = bid_idx;
+    if (bid_m * 16 >= num_tokens_post_padded[0]) return;
+  }
   int expert_id = expert_ids[bid_m];
   if (expert_id < 0 || expert_id >= E) return;
   if (expert_code_ids != nullptr && expert_code_ids[expert_id] != CodeId) return;
@@ -2731,9 +3122,12 @@ void moe_packed_gemm_mma16x32_split4_kernel(
     int32_t slot = sorted_token_ids[bid_m * 16 + tid];
     bool ok = (slot >= 0 && slot < num_valid_slots);
     unsigned mask = __ballot_sync(0x0000FFFFu, ok);
-    if (tid == 0) s_valid_cnt = __popc(mask);
-    smem.s_slots[tid] = ok ? slot : -1;
-    smem.s_arows[tid] = ok ? ((a_row_div > 1) ? (slot / a_row_div) : slot) : -1;
+    int vcnt = __popc(mask);
+    if (tid == 0) s_valid_cnt = vcnt;
+    if (vcnt >= min_valid_slots) {
+      smem.s_slots[tid] = ok ? slot : -1;
+      smem.s_arows[tid] = ok ? ((a_row_div > 1) ? (slot / a_row_div) : slot) : -1;
+    }
   }
   __syncthreads();
   if (s_valid_cnt < min_valid_slots) return;
@@ -2818,12 +3212,21 @@ void moe_packed_gemm_mma16x32_split4_mixed_band_kernel(
     int a_row_div,
     int num_blocks_max,
     FitqCodeUnits units,
-    int min_valid_slots) {
+    int min_valid_slots,
+    const int32_t* __restrict__ block_map = nullptr,
+    const int32_t* __restrict__ num_mapped_blocks = nullptr) {
   int bid_n = static_cast<int>(blockIdx.x);
-  int bid_m = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
-  if (bid_m >= num_blocks_max) return;
+  int bid_idx = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
+  if (bid_idx >= num_blocks_max) return;
 
-  if (bid_m * 16 >= num_tokens_post_padded[0]) return;
+  int bid_m;
+  if (block_map != nullptr) {
+    if (bid_idx >= num_mapped_blocks[0]) return;
+    bid_m = block_map[bid_idx];
+  } else {
+    bid_m = bid_idx;
+    if (bid_m * 16 >= num_tokens_post_padded[0]) return;
+  }
   int expert_id = expert_ids[bid_m];
   if (expert_id < 0 || expert_id >= E) return;
 
@@ -2843,9 +3246,12 @@ void moe_packed_gemm_mma16x32_split4_mixed_band_kernel(
     int32_t slot = sorted_token_ids[bid_m * 16 + tid];
     bool ok = (slot >= 0 && slot < num_valid_slots);
     unsigned mask = __ballot_sync(0x0000FFFFu, ok);
-    if (tid == 0) s_valid_cnt = __popc(mask);
-    smem.s_slots[tid] = ok ? slot : -1;
-    smem.s_arows[tid] = ok ? ((a_row_div > 1) ? (slot / a_row_div) : slot) : -1;
+    int vcnt = __popc(mask);
+    if (tid == 0) s_valid_cnt = vcnt;
+    if (vcnt >= min_valid_slots) {
+      smem.s_slots[tid] = ok ? slot : -1;
+      smem.s_arows[tid] = ok ? ((a_row_div > 1) ? (slot / a_row_div) : slot) : -1;
+    }
   }
   __syncthreads();
   if (s_valid_cnt < min_valid_slots) return;
@@ -3619,9 +4025,8 @@ void launch_moe_packed_impl(
     if (use_mma64) {
       int num_n_ctas = static_cast<int>((N + 127) / 128);
       dim3 grid = make_moe_grid3d(num_n_ctas, grid_blocks);
-      dim3 block(256);
       int k64_per_kb = static_cast<int>(eff_a8 / 64);
-      moe_packed_gemm_mma64x128_kernel<kCode><<<grid, block, 0, stream>>>(
+      moe_packed_gemm_mma64x128_kernel<kCode><<<grid, dim3(256), 0, stream>>>(
           a_c.data_ptr<int8_t>(), sc_c.data_ptr<float>(), st_c.data_ptr<float>(),
           reinterpret_cast<const uint32_t*>(w_c.data_ptr()),
           expert_offsets_ptr, expert_code_ids_ptr, sr_c.data_ptr<float>(),
@@ -3834,7 +4239,11 @@ void moe_packed_gemm_mixed_fused_into(
     int64_t block_size,
     int64_t code_mask,
     const std::vector<double>& code_units,
-    int64_t a8_block_size) {
+    int64_t a8_block_size,
+    const std::optional<torch::Tensor>& sparse_bids,
+    const std::optional<torch::Tensor>& dense_bids,
+    const std::optional<torch::Tensor>& bucket_counts,
+    bool unique_experts_per_token) {
   TORCH_CHECK(out.is_cuda() && a_i8.is_cuda() && streams_flat.is_cuda() && s_row.is_cuda() &&
                   expert_stream_offsets.is_cuda() && expert_code_ids.is_cuda(),
               "moe_packed_gemm_mixed_fused_into: inputs must be CUDA");
@@ -3933,8 +4342,7 @@ void moe_packed_gemm_mixed_fused_into(
     int num_n_ctas = static_cast<int>((N + 127) / 128);
     dim3 grid = make_moe_grid3d(num_n_ctas, grid_blocks);
     int k64_per_kb = static_cast<int>(eff_a8 / 64);
-    for (int cid = 0; cid < 15; ++cid) {
-      if ((mask & (1u << cid)) == 0u) continue;
+    auto launch_mma64_single = [&](int cid) {
       FITQ_DISPATCH_CODE(cid, {
         moe_packed_gemm_mma64x128_kernel<kCode><<<grid, dim3(256), 0, stream>>>(
             a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
@@ -3943,6 +4351,31 @@ void moe_packed_gemm_mixed_fused_into(
             num_kb, k64_per_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
             static_cast<int>(grid_blocks), units.u[cid]);
       });
+    };
+    auto launch_mma64_band = [&](auto band_tag) {
+      constexpr int kBand = decltype(band_tag)::value;
+      moe_packed_gemm_mma64x128_mixed_band_kernel<kBand><<<grid, dim3(256), 0, stream>>>(
+          a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
+          sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
+          static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+          num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+          static_cast<int>(grid_blocks), units);
+    };
+
+    if ((mask & (mask - 1u)) == 0u) {
+      launch_mma64_single(__builtin_ctz(mask));
+    } else if (k64_per_kb == 2 && num_kb > 1 && (mask & ~kBandMid2Mask) == 0u) {
+      launch_mma64_band(std::integral_constant<int, BAND_MID2>{});
+    } else if (k64_per_kb == 2 && num_kb > 1 && (mask & ~kBandMid3Mask) == 0u) {
+      launch_mma64_band(std::integral_constant<int, BAND_MID3>{});
+    } else if (k64_per_kb == 2 && num_kb > 1 && (mask & ~kBandCore4Mask) == 0u) {
+      launch_mma64_band(std::integral_constant<int, BAND_CORE4>{});
+    } else if (k64_per_kb == 2 && num_kb > 1 && (mask & ~kBandHi3Mask) == 0u) {
+      launch_mma64_band(std::integral_constant<int, BAND_HI3>{});
+    } else {
+      for (int cid = 0; cid < 15; ++cid) {
+        if (mask & (1u << cid)) launch_mma64_single(cid);
+      }
     }
     return;
   }
@@ -3952,14 +4385,35 @@ void moe_packed_gemm_mixed_fused_into(
     int dev_idx = out.device().index();
     int sm_count = get_cached_sm_count(dev_idx);
     bool do_hybrid = use_moe_hybrid16(num_kb, k64_per_kb, grid_blocks, sm_count);
+    bool skip_mma = do_hybrid && ((num_valid_slots < 3) || (unique_experts_per_token && num_valid_tokens <= 2));
+    bool has_compacted = do_hybrid && sparse_bids.has_value() && dense_bids.has_value() && bucket_counts.has_value();
+
+    torch::Tensor sp_bids_c, dn_bids_c, bcnt_c;
+    const int32_t* sp_map_ptr = nullptr;
+    const int32_t* sp_cnt_ptr = nullptr;
+    const int32_t* dn_map_ptr = nullptr;
+    const int32_t* dn_cnt_ptr = nullptr;
+    int64_t dense_grid_blocks = grid_blocks;
+    if (has_compacted) {
+      sp_bids_c = sparse_bids->to(torch::kInt32).contiguous();
+      dn_bids_c = dense_bids->to(torch::kInt32).contiguous();
+      bcnt_c = bucket_counts->to(torch::kInt32).contiguous();
+      sp_map_ptr = sp_bids_c.data_ptr<int32_t>();
+      sp_cnt_ptr = bcnt_c.data_ptr<int32_t>();
+      dn_map_ptr = dn_bids_c.data_ptr<int32_t>();
+      dn_cnt_ptr = bcnt_c.data_ptr<int32_t>() + 1;
+      dense_grid_blocks = std::min<int64_t>(dn_bids_c.numel(), std::max<int64_t>(1, num_valid_slots / 3));
+    }
+
     int min_valid = do_hybrid ? 3 : 1;
-    bool do_split4 = use_mma16x32_split4(K, num_kb, k64_per_kb, grid_blocks, sm_count);
+    bool do_split4 = use_mma16x32_split4(
+        K, num_kb, k64_per_kb, grid_blocks, sm_count, has_compacted, dense_grid_blocks);
     int num_n_ctas = do_split4 ? static_cast<int>((N + 31) / 32) : static_cast<int>((N + 127) / 128);
-    dim3 grid = make_moe_grid3d(num_n_ctas, grid_blocks);
+    dim3 grid_mma = make_moe_grid3d(num_n_ctas, dense_grid_blocks);
 
     cudaStream_t mma_stream = stream;
     MoeAuxStreamState* aux = nullptr;
-    if (do_hybrid) {
+    if (do_hybrid && !skip_mma) {
       auto& st = get_moe_aux_stream(dev_idx, stream);
       if (st.stream != nullptr) {
         aux = &st;
@@ -3973,20 +4427,24 @@ void moe_packed_gemm_mixed_fused_into(
 
     auto launch_mma16_single = [&](int cid) {
       FITQ_DISPATCH_CODE(cid, {
-        if (do_split4) {
-          moe_packed_gemm_mma16x32_split4_kernel<kCode><<<grid, dim3(128), 0, mma_stream>>>(
-              a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
-              sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
-              static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
-              num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
-              static_cast<int>(grid_blocks), units.u[cid], min_valid);
-        } else {
-          moe_packed_gemm_mma16x128_kernel<kCode><<<grid, dim3(128), 0, mma_stream>>>(
-              a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
-              sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
-              static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
-              num_kb, k64_per_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
-              static_cast<int>(grid_blocks), units.u[cid], min_valid);
+        if (!skip_mma) {
+          if (do_split4) {
+            moe_packed_gemm_mma16x32_split4_kernel<kCode><<<grid_mma, dim3(128), 0, mma_stream>>>(
+                a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
+                sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
+                static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+                num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+                static_cast<int>(dense_grid_blocks), units.u[cid], min_valid,
+                dn_map_ptr, dn_cnt_ptr);
+          } else {
+            moe_packed_gemm_mma16x128_kernel<kCode><<<grid_mma, dim3(128), 0, mma_stream>>>(
+                a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
+                sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
+                static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+                num_kb, k64_per_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+                static_cast<int>(dense_grid_blocks), units.u[cid], min_valid,
+                dn_map_ptr, dn_cnt_ptr);
+          }
         }
         if (do_hybrid) {
           constexpr bool kSingleNt = (FitqCodeTraits<kCode>::kW >= 16);
@@ -4003,7 +4461,8 @@ void moe_packed_gemm_mixed_fused_into(
                 sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
                 static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
                 num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
-                static_cast<int>(grid_blocks), units.u[cid]);
+                static_cast<int>(grid_blocks), units.u[cid],
+                sp_map_ptr, sp_cnt_ptr);
           };
           if (splits == 4) launch_sp(std::integral_constant<int, 4>{});
           else if (splits == 2) launch_sp(std::integral_constant<int, 2>{});
@@ -4014,20 +4473,24 @@ void moe_packed_gemm_mixed_fused_into(
 
     auto launch_mma16_band = [&](auto band_tag) {
       constexpr int kBand = decltype(band_tag)::value;
-      if (do_split4) {
-        moe_packed_gemm_mma16x32_split4_mixed_band_kernel<kBand><<<grid, dim3(128), 0, mma_stream>>>(
-            a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
-            sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
-            static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
-            num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
-            static_cast<int>(grid_blocks), units, min_valid);
-      } else {
-        moe_packed_gemm_mma16x128_mixed_band_kernel<kBand><<<grid, dim3(128), 0, mma_stream>>>(
-            a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
-            sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
-            static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
-            num_kb, k64_per_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
-            static_cast<int>(grid_blocks), units, min_valid);
+      if (!skip_mma) {
+        if (do_split4) {
+          moe_packed_gemm_mma16x32_split4_mixed_band_kernel<kBand><<<grid_mma, dim3(128), 0, mma_stream>>>(
+              a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
+              sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
+              static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+              num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+              static_cast<int>(dense_grid_blocks), units, min_valid,
+              dn_map_ptr, dn_cnt_ptr);
+        } else {
+          moe_packed_gemm_mma16x128_mixed_band_kernel<kBand><<<grid_mma, dim3(128), 0, mma_stream>>>(
+              a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
+              sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
+              static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+              num_kb, k64_per_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+              static_cast<int>(dense_grid_blocks), units, min_valid,
+              dn_map_ptr, dn_cnt_ptr);
+        }
       }
       if (do_hybrid) {
         constexpr bool kSingleNt = moe_band_is_single_nt<kBand>();
@@ -4044,7 +4507,8 @@ void moe_packed_gemm_mixed_fused_into(
               sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
               static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
               num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
-              static_cast<int>(grid_blocks), units);
+              static_cast<int>(grid_blocks), units,
+              sp_map_ptr, sp_cnt_ptr);
         };
         if (splits == 4) launch_sp(std::integral_constant<int, 4>{});
         else if (splits == 2) launch_sp(std::integral_constant<int, 2>{});
@@ -4054,13 +4518,13 @@ void moe_packed_gemm_mixed_fused_into(
 
     if ((mask & (mask - 1u)) == 0u) {
       launch_mma16_single(__builtin_ctz(mask));
-    } else if ((mask & ~kBandMid2Mask) == 0u) {
+    } else if (k64_per_kb == 2 && (mask & ~kBandMid2Mask) == 0u) {
       launch_mma16_band(std::integral_constant<int, BAND_MID2>{});
-    } else if ((mask & ~kBandMid3Mask) == 0u) {
+    } else if (k64_per_kb == 2 && (mask & ~kBandMid3Mask) == 0u) {
       launch_mma16_band(std::integral_constant<int, BAND_MID3>{});
-    } else if ((mask & ~kBandCore4Mask) == 0u) {
+    } else if (k64_per_kb == 2 && (mask & ~kBandCore4Mask) == 0u) {
       launch_mma16_band(std::integral_constant<int, BAND_CORE4>{});
-    } else if ((mask & ~kBandHi3Mask) == 0u) {
+    } else if (k64_per_kb == 2 && (mask & ~kBandHi3Mask) == 0u) {
       launch_mma16_band(std::integral_constant<int, BAND_HI3>{});
     } else {
       for (int cid = 0; cid < 15; ++cid) {

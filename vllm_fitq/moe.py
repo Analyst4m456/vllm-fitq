@@ -1100,11 +1100,10 @@ class FitqMoEMethod(FusedMoEMethodBase):
 
         # Align routed token slots by expert without host synchronization (CUDA Graph safe).
         # 2-tier roofline dispatch (validated on sm_80 across E=128..384):
-        #   slots <= 40*E : block_size=16 (concurrent sparse16 dp4a || mma16x32_split4/mma16x128 DAG;
-        #                   beats bs=4 across M=1,6,8,12,18,24,32,48 with zero Zipf straggler tail)
-        #   slots >  40*E : block_size=64 (BM=64xBN=128 INT8 MMA; full long-prefill weight reuse)
+        #   slots <= 24*E : block_size=16 (concurrent sparse16 dp4a || mma16x32_split4/mma16x128 DAG)
+        #   slots >  24*E : block_size=64 (8-warp mma64x128 V3.5 + mi_mask + BAND fusion + 64B BF16 epilogue)
         routed_slots = M * top_k
-        block_size = 16 if routed_slots <= 40 * layer.global_num_experts else 64
+        block_size = 16 if routed_slots <= 24 * layer.global_num_experts else 64
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
             topk_ids,
             block_size,
@@ -1210,6 +1209,7 @@ class FitqMoEMethod(FusedMoEMethodBase):
                     128,
                     128,
                     clamp_val,
+                    return_block_sum=False,
                 )
                 a8_w2 = (a2, sc2, st2)
             else:

@@ -206,17 +206,9 @@ __device__ __forceinline__ void apply_sign4_block128(
   v3 = (s4 & 8u) ? -v3 : v3;
 }
 
-// Warp-level 32-element Sylvester FWHT in FP32.
-__device__ __forceinline__ void fwht32_warp(float& v, int lane) {
-#pragma unroll
-  for (int h = 1; h < 32; h <<= 1) {
-    float other = __shfl_xor_sync(0xFFFFFFFFu, v, h);
-    v = (lane & h) ? (other - v) : (v + other);
-  }
-}
-
 // Bit-exact contiguous 4-elem/lane Kronecker Sylvester FWHT-128 (H_128 = H_32 x H_4).
-// Lane `lane` holds elements (4*lane + 0..3). Evaluates stages h=1,2,4,8,16,32,64 in exact order.
+// Stage-interleaved across v0..v3 with 0-ULP IEEE-754 XOR-sign butterfly (halves FADD 40->20,
+// offloads sign-flip to SM80 ALU pipe, hides ~22-cycle SHFL latency at low occupancy).
 __device__ __forceinline__ void fwht128_contig4_warp(
     float& v0, float& v1, float& v2, float& v3, int lane, float inv_sqrt_128) {
   float a0 = v0 + v1;
@@ -228,10 +220,18 @@ __device__ __forceinline__ void fwht128_contig4_warp(
   v2 = a0 - a2;
   v3 = a1 - a3;
 
-  fwht32_warp(v0, lane);
-  fwht32_warp(v1, lane);
-  fwht32_warp(v2, lane);
-  fwht32_warp(v3, lane);
+#pragma unroll
+  for (int h = 1; h < 32; h <<= 1) {
+    uint32_t sm = (lane & h) ? 0x80000000u : 0u;
+    float o0 = __shfl_xor_sync(0xFFFFFFFFu, v0, h);
+    float o1 = __shfl_xor_sync(0xFFFFFFFFu, v1, h);
+    float o2 = __shfl_xor_sync(0xFFFFFFFFu, v2, h);
+    float o3 = __shfl_xor_sync(0xFFFFFFFFu, v3, h);
+    v0 = __fadd_rn(o0, __uint_as_float(__float_as_uint(v0) ^ sm));
+    v1 = __fadd_rn(o1, __uint_as_float(__float_as_uint(v1) ^ sm));
+    v2 = __fadd_rn(o2, __uint_as_float(__float_as_uint(v2) ^ sm));
+    v3 = __fadd_rn(o3, __uint_as_float(__float_as_uint(v3) ^ sm));
+  }
 
   v0 *= inv_sqrt_128;
   v1 *= inv_sqrt_128;
@@ -334,7 +334,9 @@ __device__ __forceinline__ void rot128_a8_block_warp(
   if (lane == 0) {
     float sc = __fdiv_rn(amax, 127.0f);
     scale_row[b] = sc;
-    bsum_row[b] = bsum;
+    if (bsum_row != nullptr) {
+      bsum_row[b] = bsum;
+    }
     out_sc = sc;
     out_bsum = bsum;
   }
@@ -584,7 +586,7 @@ __global__ void rot128_a8_128_fused_stok_kernel(
 
   int8_t* a_row = a_i8 + static_cast<int64_t>(m) * K;
   float* sc_row = scale_out + static_cast<int64_t>(m) * num_blocks_k;
-  int32_t* bs_row = block_sum_out + static_cast<int64_t>(m) * num_blocks_k;
+  int32_t* bs_row = (block_sum_out != nullptr) ? (block_sum_out + static_cast<int64_t>(m) * num_blocks_k) : nullptr;
 
   const uint32_t* row_signs = sign_in;
   if (expert_per_row != nullptr) {
@@ -594,7 +596,7 @@ __global__ void rot128_a8_128_fused_stok_kernel(
         reinterpret_cast<uint32_t*>(a_row + (static_cast<int64_t>(b) << 7))[lane] = 0u;
         if (lane == 0) {
           sc_row[b] = 0.0f;
-          bs_row[b] = 0;
+          if (bs_row != nullptr) bs_row[b] = 0;
         }
       }
       if (tid == 0) {
@@ -872,7 +874,9 @@ rot_a8_quant_impl(
     bool use_fused = (M >= sm_count / 2) || (num_blocks_k <= 64);
 
     if (use_fused) {
-      int max_warps = (M <= 4) ? 32 : ((M < sm_count / 2) ? 16 : 8);
+      // Keep >=20 warps (exact divisor of D=5120 -> 40 blocks) across M <= sm_count
+      // so small-M decode (M=6..48) halves per-warp serial FWHT blocks (4 -> 2).
+      int max_warps = (M <= 4) ? 32 : ((M <= sm_count) ? 24 : 8);
       int cap_warps = static_cast<int>(std::min<int64_t>(num_blocks_k, max_warps));
       int num_warps = 0;
       for (int w = cap_warps; w >= 4; --w) {
@@ -1130,6 +1134,7 @@ torch::Tensor moe_inv_rot_out(
 namespace {
 
 // Fused w2 Stage 4 inverse rotation (rot_out == 128) + topk_weights + FP32-accumulated combine.
+// Warp-ballot pre-compaction for top_k <= 32 eliminates serial metadata scans & weight stalls.
 // Grid: (M, ceil(num_blocks / num_warps)); each warp owns one 128-element D-block across top_k slots.
 template <typename InT, typename OutT, typename WeightT>
 __global__ void moe_inv_rot128_combine_kernel(
@@ -1139,6 +1144,7 @@ __global__ void moe_inv_rot128_combine_kernel(
     const WeightT* __restrict__ topk_weights,
     int64_t signs_stride_u32,
     int num_experts,
+    int expert_id_offset,
     OutT* __restrict__ out,
     int64_t D,
     int top_k,
@@ -1160,58 +1166,116 @@ __global__ void moe_inv_rot128_combine_kernel(
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
   int64_t row_base = static_cast<int64_t>(m) * top_k;
 
-  auto find_next_valid = [&](int start_k, int& out_e) -> int {
-    for (int kk = start_k; kk < top_k; ++kk) {
-      int e = expert_per_row[row_base + kk];
+  if (top_k <= 32) {
+    // Coalesced 1-transaction warp load of all top_k expert IDs & routing weights.
+    int my_e = -1;
+    float my_w = 0.0f;
+    if (lane < top_k) {
+      int e = expert_per_row[row_base + lane] - expert_id_offset;
       if (e >= 0 && e < num_experts) {
-        out_e = e;
-        return kk;
+        my_e = e;
+        my_w = load_as_fp32(topk_weights, row_base + lane);
       }
     }
-    return top_k;
-  };
+    unsigned valid_mask = __ballot_sync(0xFFFFFFFFu, my_e >= 0);
+    if (valid_mask != 0u) {
+      int cur_k = __ffs(valid_mask) - 1;
+      valid_mask &= (valid_mask - 1u);
+      int cur_e = __shfl_sync(0xFFFFFFFFu, my_e, cur_k);
+      float cur_w = __shfl_sync(0xFFFFFFFFu, my_w, cur_k);
 
-  int cur_e = -1;
-  int cur_k = find_next_valid(0, cur_e);
-  if (cur_k < top_k) {
-    // 2-stage software pipeline: overlap next valid slot's y_rot + out_signs loads
-    // with current slot's FWHT-128 butterfly and weighted accumulation.
-    int64_t cur_row = row_base + cur_k;
-    RawVec4<InT> cur_raw = load4_raw(y_rot + cur_row * D + col_off, in_aligned);
-    uint32_t cur_sw = out_signs[static_cast<int64_t>(cur_e) * signs_stride_u32 + sign_word_off];
+      RawVec4<InT> cur_raw = load4_raw(y_rot + (row_base + cur_k) * D + col_off, in_aligned);
+      uint32_t cur_sw = out_signs[static_cast<int64_t>(cur_e) * signs_stride_u32 + sign_word_off];
 
-    while (true) {
-      int next_e = -1;
-      int next_k = find_next_valid(cur_k + 1, next_e);
-      RawVec4<InT> next_raw{};
-      uint32_t next_sw = 0u;
-      bool has_next = (next_k < top_k);
-      if (has_next) {
-        int64_t next_row = row_base + next_k;
-        next_raw = load4_raw(y_rot + next_row * D + col_off, in_aligned);
-        next_sw = out_signs[static_cast<int64_t>(next_e) * signs_stride_u32 + sign_word_off];
+      while (true) {
+        bool has_next = (valid_mask != 0u);
+        int next_k = 0;
+        float next_w = 0.0f;
+        RawVec4<InT> next_raw{};
+        uint32_t next_sw = 0u;
+        if (has_next) {
+          next_k = __ffs(valid_mask) - 1;
+          valid_mask &= (valid_mask - 1u);
+          int next_e = __shfl_sync(0xFFFFFFFFu, my_e, next_k);
+          next_w = __shfl_sync(0xFFFFFFFFu, my_w, next_k);
+          next_raw = load4_raw(y_rot + (row_base + next_k) * D + col_off, in_aligned);
+          next_sw = out_signs[static_cast<int64_t>(next_e) * signs_stride_u32 + sign_word_off];
+        }
+
+        float v0, v1, v2, v3;
+        unpack4_as_fp32(cur_raw, v0, v1, v2, v3);
+        fwht128_contig4_warp(v0, v1, v2, v3, lane, 1.0f);
+
+        uint32_t s4 = cur_sw >> sign_shift;
+        v0 = (s4 & 1u) ? -v0 : v0;
+        v1 = (s4 & 2u) ? -v1 : v1;
+        v2 = (s4 & 4u) ? -v2 : v2;
+        v3 = (s4 & 8u) ? -v3 : v3;
+
+        float w_scaled = cur_w * inv_sqrt_128;
+        acc0 = fmaf(v0, w_scaled, acc0);
+        acc1 = fmaf(v1, w_scaled, acc1);
+        acc2 = fmaf(v2, w_scaled, acc2);
+        acc3 = fmaf(v3, w_scaled, acc3);
+
+        if (!has_next) break;
+        cur_w = next_w;
+        cur_raw = next_raw;
+        cur_sw = next_sw;
       }
+    }
+  } else {
+    auto find_next_valid = [&](int start_k, int& out_e) -> int {
+      for (int kk = start_k; kk < top_k; ++kk) {
+        int e = expert_per_row[row_base + kk] - expert_id_offset;
+        if (e >= 0 && e < num_experts) {
+          out_e = e;
+          return kk;
+        }
+      }
+      return top_k;
+    };
 
-      float v0, v1, v2, v3;
-      unpack4_as_fp32(cur_raw, v0, v1, v2, v3);
-      fwht128_contig4_warp(v0, v1, v2, v3, lane, inv_sqrt_128);
+    int cur_e = -1;
+    int cur_k = find_next_valid(0, cur_e);
+    if (cur_k < top_k) {
+      int64_t cur_row = row_base + cur_k;
+      RawVec4<InT> cur_raw = load4_raw(y_rot + cur_row * D + col_off, in_aligned);
+      uint32_t cur_sw = out_signs[static_cast<int64_t>(cur_e) * signs_stride_u32 + sign_word_off];
 
-      uint32_t s4 = cur_sw >> sign_shift;
-      v0 = (s4 & 1u) ? -v0 : v0;
-      v1 = (s4 & 2u) ? -v1 : v1;
-      v2 = (s4 & 4u) ? -v2 : v2;
-      v3 = (s4 & 8u) ? -v3 : v3;
+      while (true) {
+        int next_e = -1;
+        int next_k = find_next_valid(cur_k + 1, next_e);
+        RawVec4<InT> next_raw{};
+        uint32_t next_sw = 0u;
+        bool has_next = (next_k < top_k);
+        if (has_next) {
+          int64_t next_row = row_base + next_k;
+          next_raw = load4_raw(y_rot + next_row * D + col_off, in_aligned);
+          next_sw = out_signs[static_cast<int64_t>(next_e) * signs_stride_u32 + sign_word_off];
+        }
 
-      float w = load_as_fp32(topk_weights, row_base + cur_k);
-      acc0 = fmaf(v0, w, acc0);
-      acc1 = fmaf(v1, w, acc1);
-      acc2 = fmaf(v2, w, acc2);
-      acc3 = fmaf(v3, w, acc3);
+        float v0, v1, v2, v3;
+        unpack4_as_fp32(cur_raw, v0, v1, v2, v3);
+        fwht128_contig4_warp(v0, v1, v2, v3, lane, 1.0f);
 
-      if (!has_next) break;
-      cur_k = next_k;
-      cur_raw = next_raw;
-      cur_sw = next_sw;
+        uint32_t s4 = cur_sw >> sign_shift;
+        v0 = (s4 & 1u) ? -v0 : v0;
+        v1 = (s4 & 2u) ? -v1 : v1;
+        v2 = (s4 & 4u) ? -v2 : v2;
+        v3 = (s4 & 8u) ? -v3 : v3;
+
+        float w_scaled = load_as_fp32(topk_weights, row_base + cur_k) * inv_sqrt_128;
+        acc0 = fmaf(v0, w_scaled, acc0);
+        acc1 = fmaf(v1, w_scaled, acc1);
+        acc2 = fmaf(v2, w_scaled, acc2);
+        acc3 = fmaf(v3, w_scaled, acc3);
+
+        if (!has_next) break;
+        cur_k = next_k;
+        cur_raw = next_raw;
+        cur_sw = next_sw;
+      }
     }
   }
 
@@ -1229,6 +1293,7 @@ __global__ void moe_inv_rot128_silu_rot128_a8_kernel(
     int64_t w13_signs_stride_u32,
     int64_t w2_signs_stride_u32,
     int num_experts,
+    int expert_id_offset,
     bool w2_shared_sign,
     int8_t* __restrict__ a_i8,
     float* __restrict__ scale_out,
@@ -1246,15 +1311,15 @@ __global__ void moe_inv_rot128_silu_rot128_a8_kernel(
 
   int8_t* a_row = a_i8 + static_cast<int64_t>(row) * I;
   float* sc_row = scale_out + static_cast<int64_t>(row) * num_blocks;
-  int32_t* bs_row = bsum_out + static_cast<int64_t>(row) * num_blocks;
+  int32_t* bs_row = (bsum_out != nullptr) ? (bsum_out + static_cast<int64_t>(row) * num_blocks) : nullptr;
 
-  int e = expert_per_row[row];
+  int e = expert_per_row[row] - expert_id_offset;
   if (e < 0 || e >= num_experts) {
     for (int b = warp_id; b < num_blocks; b += num_warps) {
       reinterpret_cast<uint32_t*>(a_row + (static_cast<int64_t>(b) << 7))[lane] = 0u;
       if (lane == 0) {
         sc_row[b] = 0.0f;
-        bs_row[b] = 0;
+        if (bs_row != nullptr) bs_row[b] = 0;
       }
     }
     if (tid == 0) s_tok_out[row] = 0.0f;
@@ -1269,8 +1334,7 @@ __global__ void moe_inv_rot128_silu_rot128_a8_kernel(
                                  : (w2_sign_in + static_cast<int64_t>(e) * w2_signs_stride_u32);
   bool in_aligned = is_vec4_aligned(w13_rot);
 
-  NeumaierSum warp_acc;
-  for (int b = warp_id; b < num_blocks; b += num_warps) {
+  auto process_block = [&](int b, float& out_sc, int32_t& out_bsum) {
     int k_base = b << 7;
     int col_off = k_base + (lane << 2);
 
@@ -1286,12 +1350,14 @@ __global__ void moe_inv_rot128_silu_rot128_a8_kernel(
     fwht128_contig4_warp(u0, u1, u2, u3, lane, inv_sqrt_128);
     apply_sign4_block128(w13_signs, num_blocks + b, lane, u0, u1, u2, u3);
 
+    // __fdividef is <=2 ULP for 1 + __expf(-g) <= 5.54e34 << 2^126 (g >= -80.0f),
+    // eliminating 4x full IEEE SW divisions while keeping quantizer s_inv/sc strictly __fdiv_rn.
     auto act_one = [clamp_limit](float g, float u) -> float {
       if (clamp_limit > 0.0f) {
         g = fminf(g, clamp_limit);
         u = fminf(fmaxf(u, -clamp_limit), clamp_limit);
       }
-      float silu_g = (g < -88.0f) ? 0.0f : (g / (1.0f + __expf(-g)));
+      float silu_g = (g < -80.0f) ? 0.0f : __fdividef(g, 1.0f + __expf(-g));
       return silu_g * u;
     };
 
@@ -1337,13 +1403,59 @@ __global__ void moe_inv_rot128_silu_rot128_a8_kernel(
     if (lane == 0) {
       float sc = __fdiv_rn(amax, 127.0f);
       sc_row[b] = sc;
-      bs_row[b] = bsum;
+      if (bs_row != nullptr) bs_row[b] = bsum;
+      out_sc = sc;
+      out_bsum = bsum;
+    }
+  };
+
+  __shared__ float smem_s[32];
+  __shared__ float smem_c[32];
+
+  if (num_blocks == num_warps && num_warps <= 16) {
+    // 1-block/warp fast path (DeepSeek I_loc=1152 -> num_blocks=num_warps=9):
+    // direct exact TwoProd (hi, lo) into smem + skip dead off=16 shuffle.
+    float sc = 0.0f;
+    int32_t bsum = 0;
+    process_block(warp_id, sc, bsum);
+    if (lane == 0) {
+      float bf = static_cast<float>(bsum);
+      float hi = __fmul_rn(sc, bf);
+      float lo = __fmaf_rn(sc, bf, -hi);
+      smem_s[warp_id] = hi;
+      smem_c[warp_id] = lo;
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+      NeumaierSum total;
+      if (lane < num_warps) {
+        total.sum = smem_s[lane];
+        total.comp = smem_c[lane];
+      }
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) {
+        float os = __shfl_down_sync(0xFFFFFFFFu, total.sum, off);
+        float oc = __shfl_down_sync(0xFFFFFFFFu, total.comp, off);
+        total.merge(os, oc);
+      }
+      if (lane == 0) {
+        s_tok_out[row] = total.value();
+      }
+    }
+    return;
+  }
+
+  NeumaierSum warp_acc;
+  for (int b = warp_id; b < num_blocks; b += num_warps) {
+    float sc = 0.0f;
+    int32_t bsum = 0;
+    process_block(b, sc, bsum);
+    if (lane == 0) {
       warp_acc.add_exact_prod(sc, bsum);
     }
   }
 
-  __shared__ float smem_s[32];
-  __shared__ float smem_c[32];
   if (lane == 0) {
     smem_s[warp_id] = warp_acc.sum;
     smem_c[warp_id] = warp_acc.comp;
@@ -1368,6 +1480,241 @@ __global__ void moe_inv_rot128_silu_rot128_a8_kernel(
   }
 }
 
+// ============================================================================
+// Single-launch decode MoE prep co-kernel (block_size=16, R <= 512, E_loc <= 512):
+//   blockIdx.x == 0:    1-CTA moe_align_and_classify_16 (inline expert_map,
+//                       sorted_token_ids, expert_ids, num_tokens_post_padded,
+//                       deterministic Pigeonhole-compacted sparse_bids [cnt==2 then cnt==1]
+//                       + dense_bids [cnt>=3] + bucket_counts[2]).
+//   blockIdx.x == 1..M: rot128_a8_128_fused_stok (20 warps = 640T, bsum=nullptr).
+// Eliminates separate moe_align_block_size + emap[ids.long()] + serial rot_a8_quant,
+// reduces CUDA Graph node count by -1/layer, and shrinks mma16 grid 3.0x via Pigeonhole.
+// ============================================================================
+struct PrepRotAlign16Smem {
+  union {
+    struct {
+      int32_t counts[512];
+      int32_t write_pos[512];
+      int32_t slot_e[512];
+      int32_t blk_cnt[512];
+      uint32_t warp_scan[20];
+      int32_t n_blocks;
+      uint32_t pack_totals;
+    } align;
+    struct {
+      float smem_s[32];
+      float smem_c[32];
+    } rot;
+  } u;
+};
+
+template <typename InT>
+__global__ void moe_prep_rot_align_16_kernel(
+    const InT* __restrict__ x,
+    const uint32_t* __restrict__ sign_in,
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ expert_map,
+    int8_t* __restrict__ a_i8,
+    float* __restrict__ scale_out,
+    float* __restrict__ s_tok_out,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ num_tokens_post_padded,
+    int32_t* __restrict__ sparse_bids,
+    int32_t* __restrict__ dense_bids,
+    int32_t* __restrict__ bucket_counts,
+    int64_t K,
+    int num_blocks_k,
+    int R,
+    int global_e,
+    int local_e,
+    float inv_sqrt_128) {
+  __shared__ PrepRotAlign16Smem smem;
+  int tid = threadIdx.x;    // 0..639 (20 warps)
+  int warp_id = tid >> 5;   // 0..19
+  int lane = tid & 31;      // 0..31
+
+  if (blockIdx.x == 0) {
+    auto& s = smem.u.align;
+    if (tid < local_e) {
+      s.counts[tid] = 0;
+    }
+    __syncthreads();
+
+    if (tid < R) {
+      int32_t ge = topk_ids[tid];
+      int32_t le;
+      if (expert_map != nullptr) {
+        le = (ge >= 0 && ge < global_e) ? expert_map[ge] : -1;
+      } else {
+        le = (ge >= 0 && ge < local_e) ? ge : -1;
+      }
+      if (le >= local_e) le = -1;
+      s.slot_e[tid] = le;
+      if (le >= 0) {
+        atomicAdd(&s.counts[le], 1);
+      }
+    }
+    __syncthreads();
+
+    // Parallel exclusive prefix sum of ceil(counts[e] / 16) across e=0..511 (warps 0..15).
+    uint32_t e_cnt = 0u;
+    uint32_t e_blks = 0u;
+    uint32_t e_excl = 0u;
+    if (tid < 512) {
+      e_cnt = (tid < local_e) ? static_cast<uint32_t>(s.counts[tid]) : 0u;
+      e_blks = (e_cnt + 15u) >> 4;
+      uint32_t incl = e_blks;
+#pragma unroll
+      for (int d = 1; d < 32; d <<= 1) {
+        uint32_t up = __shfl_up_sync(0xFFFFFFFFu, incl, d);
+        if (lane >= d) incl += up;
+      }
+      e_excl = incl - e_blks;
+      if (lane == 31) s.warp_scan[warp_id] = incl;
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+      uint32_t wv = (lane < 16) ? s.warp_scan[lane] : 0u;
+      uint32_t wincl = wv;
+#pragma unroll
+      for (int d = 1; d < 16; d <<= 1) {
+        uint32_t up = __shfl_up_sync(0xFFFFFFFFu, wincl, d);
+        if (lane >= d) wincl += up;
+      }
+      if (lane < 16) s.warp_scan[lane] = wincl - wv;
+      if (lane == 15) s.n_blocks = static_cast<int32_t>(wincl);
+    }
+    __syncthreads();
+
+    int32_t n_blocks = s.n_blocks;
+    int32_t total_padded = n_blocks * 16;
+    if (tid < local_e && e_blks > 0u) {
+      int32_t start_blk = static_cast<int32_t>(s.warp_scan[warp_id] + e_excl);
+      s.write_pos[tid] = start_blk * 16;
+      for (uint32_t k = 0; k < e_blks; ++k) {
+        int32_t blk_id = start_blk + static_cast<int32_t>(k);
+        expert_ids[blk_id] = tid;
+        uint32_t rem = e_cnt - (k << 4);
+        s.blk_cnt[blk_id] = static_cast<int32_t>((rem > 16u) ? 16u : rem);
+      }
+    }
+    for (int i = tid; i < total_padded; i += blockDim.x) {
+      sorted_token_ids[i] = R;
+    }
+    if (tid == 0) {
+      num_tokens_post_padded[0] = total_padded;
+    }
+    __syncthreads();
+
+    // Scatter valid slots into sorted_token_ids + 3-in-1 10-bit packed prefix scan
+    // classifying blocks into sparse (cnt==2 before cnt==1) and dense (cnt>=3).
+    if (tid < R) {
+      int32_t le = s.slot_e[tid];
+      if (le >= 0) {
+        int32_t pos = atomicAdd(&s.write_pos[le], 1);
+        sorted_token_ids[pos] = tid;
+      }
+    }
+
+    int32_t my_cnt = 0;
+    uint32_t p_excl = 0u;
+    if (tid < 512) {
+      my_cnt = (tid < n_blocks) ? s.blk_cnt[tid] : 0;
+      uint32_t pv = (my_cnt == 2)
+                        ? 1u
+                        : ((my_cnt == 1) ? (1u << 10) : ((my_cnt >= 3) ? (1u << 20) : 0u));
+      uint32_t pincl = pv;
+#pragma unroll
+      for (int d = 1; d < 32; d <<= 1) {
+        uint32_t up = __shfl_up_sync(0xFFFFFFFFu, pincl, d);
+        if (lane >= d) pincl += up;
+      }
+      p_excl = pincl - pv;
+      if (lane == 31) s.warp_scan[warp_id] = pincl;
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+      uint32_t wv = (lane < 16) ? s.warp_scan[lane] : 0u;
+      uint32_t wincl = wv;
+#pragma unroll
+      for (int d = 1; d < 16; d <<= 1) {
+        uint32_t up = __shfl_up_sync(0xFFFFFFFFu, wincl, d);
+        if (lane >= d) wincl += up;
+      }
+      if (lane < 16) s.warp_scan[lane] = wincl - wv;
+      if (lane == 15) s.pack_totals = wincl;
+    }
+    __syncthreads();
+
+    uint32_t tot = s.pack_totals;
+    uint32_t tot_sp2 = tot & 0x3FFu;
+    uint32_t tot_sp1 = (tot >> 10) & 0x3FFu;
+    uint32_t tot_dn = (tot >> 20) & 0x3FFu;
+    if (tid < n_blocks) {
+      uint32_t base = s.warp_scan[warp_id] + p_excl;
+      if (my_cnt == 2) {
+        sparse_bids[base & 0x3FFu] = tid;
+      } else if (my_cnt == 1) {
+        sparse_bids[tot_sp2 + ((base >> 10) & 0x3FFu)] = tid;
+      } else if (my_cnt >= 3) {
+        dense_bids[(base >> 20) & 0x3FFu] = tid;
+      }
+    }
+    if (tid == 0) {
+      bucket_counts[0] = static_cast<int32_t>(tot_sp2 + tot_sp1);
+      bucket_counts[1] = static_cast<int32_t>(tot_dn);
+    }
+    return;
+  }
+
+  // blockIdx.x == 1..M: Stage 1 rot128 + block-128 dynamic A8 + Neumaier S_tok (20 warps).
+  int m = static_cast<int>(blockIdx.x) - 1;
+  constexpr int num_warps = 20;
+  int8_t* a_row = a_i8 + static_cast<int64_t>(m) * K;
+  float* sc_row = scale_out + static_cast<int64_t>(m) * num_blocks_k;
+  const InT* x_row = x + static_cast<int64_t>(m) * K;
+  bool x_aligned = is_vec4_aligned(x);
+
+  NeumaierSum warp_acc;
+  for (int b = warp_id; b < num_blocks_k; b += num_warps) {
+    float sc = 0.0f;
+    int32_t bsum = 0;
+    rot128_a8_block_warp(
+        x_row, sign_in, a_row, sc_row, nullptr,
+        b, lane, inv_sqrt_128, x_aligned, sc, bsum);
+    if (lane == 0) {
+      warp_acc.add_exact_prod(sc, bsum);
+    }
+  }
+
+  auto& sr = smem.u.rot;
+  if (lane == 0) {
+    sr.smem_s[warp_id] = warp_acc.sum;
+    sr.smem_c[warp_id] = warp_acc.comp;
+  }
+  __syncthreads();
+
+  if (warp_id == 0) {
+    NeumaierSum total;
+    if (lane < num_warps) {
+      total.sum = sr.smem_s[lane];
+      total.comp = sr.smem_c[lane];
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float os = __shfl_down_sync(0xFFFFFFFFu, total.sum, off);
+      float oc = __shfl_down_sync(0xFFFFFFFFu, total.comp, off);
+      total.merge(os, oc);
+    }
+    if (lane == 0) {
+      s_tok_out[m] = total.value();
+    }
+  }
+}
+
 }  // namespace
 
 torch::Tensor moe_inv_rot_out_combine(
@@ -1378,7 +1725,8 @@ torch::Tensor moe_inv_rot_out_combine(
     int64_t num_tokens,
     int64_t top_k,
     int64_t rot_out,
-    c10::ScalarType out_dtype) {
+    c10::ScalarType out_dtype,
+    int64_t expert_id_offset) {
   TORCH_CHECK(y_rot.is_cuda() && out_signs.is_cuda() && expert_per_row.is_cuda() && topk_weights.is_cuda(),
               "moe_inv_rot_out_combine: inputs must be CUDA");
   TORCH_CHECK(rot_out == 128, "moe_inv_rot_out_combine: requires rot_out == 128, got ", rot_out);
@@ -1431,6 +1779,7 @@ torch::Tensor moe_inv_rot_out_combine(
             tw_ptr,
             signs_c.size(1),
             static_cast<int>(signs_c.size(0)),
+            static_cast<int>(expert_id_offset),
             out_ptr,
             D,
             static_cast<int>(top_k),
@@ -1467,7 +1816,9 @@ moe_inv_rot_silu_rot_a8(
     int64_t rot_out,
     int64_t rot_in,
     int64_t a8_block_size,
-    double clamp_limit) {
+    double clamp_limit,
+    int64_t expert_id_offset,
+    bool return_block_sum) {
   TORCH_CHECK(w13_rot.is_cuda() && w13_out_signs.is_cuda() && w2_sign_in.is_cuda() && expert_per_row.is_cuda(),
               "moe_inv_rot_silu_rot_a8: inputs must be CUDA");
   TORCH_CHECK(rot_out == 128 && rot_in == 128 && a8_block_size == 128,
@@ -1500,7 +1851,9 @@ moe_inv_rot_silu_rot_a8(
   auto opts = w13_in.options();
   auto a_i8 = torch::empty({R, I}, opts.dtype(torch::kInt8));
   auto scale = torch::empty({R, num_blocks}, opts.dtype(torch::kFloat32));
-  auto block_sum = torch::empty({R, num_blocks}, opts.dtype(torch::kInt32));
+  auto block_sum = return_block_sum
+                       ? torch::empty({R, num_blocks}, opts.dtype(torch::kInt32))
+                       : torch::empty({0}, opts.dtype(torch::kInt32));
   auto s_tok = torch::empty({R}, opts.dtype(torch::kFloat32));
   if (R == 0 || I == 0) return {a_i8, scale, s_tok, block_sum};
 
@@ -1520,6 +1873,7 @@ moe_inv_rot_silu_rot_a8(
   if (num_warps < 1) num_warps = 1;
   float inv_sqrt_128 = static_cast<float>(1.0 / std::sqrt(128.0));
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  int32_t* bsum_ptr = return_block_sum ? block_sum.data_ptr<int32_t>() : nullptr;
 
   auto launch = [&](const auto* w13_ptr) {
     using InT = std::remove_const_t<std::remove_pointer_t<decltype(w13_ptr)>>;
@@ -1532,10 +1886,11 @@ moe_inv_rot_silu_rot_a8(
             w13_s.size(1),
             w2_shared_sign ? 0 : w2_s.size(1),
             static_cast<int>(w13_s.size(0)),
+            static_cast<int>(expert_id_offset),
             w2_shared_sign,
             a_i8.data_ptr<int8_t>(),
             scale.data_ptr<float>(),
-            block_sum.data_ptr<int32_t>(),
+            bsum_ptr,
             s_tok.data_ptr<float>(),
             I,
             static_cast<int>(num_blocks),
@@ -1549,6 +1904,115 @@ moe_inv_rot_silu_rot_a8(
     launch(reinterpret_cast<const __nv_bfloat16*>(w13_in.data_ptr<at::BFloat16>()));
   }
   return {a_i8, scale, s_tok, block_sum};
+}
+
+std::tuple<
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor>
+moe_prep_rot_align_16(
+    const torch::Tensor& x,
+    const std::optional<torch::Tensor>& sign_in,
+    const torch::Tensor& topk_ids,
+    const std::optional<torch::Tensor>& expert_map,
+    int64_t global_num_experts,
+    int64_t num_local_experts) {
+  TORCH_CHECK(x.is_cuda() && topk_ids.is_cuda(), "moe_prep_rot_align_16: inputs must be CUDA");
+  TORCH_CHECK(x.dim() == 2 && topk_ids.dim() == 2, "moe_prep_rot_align_16: x and topk_ids must be 2D");
+  int64_t M = x.size(0);
+  int64_t K = x.size(1);
+  int64_t top_k = topk_ids.size(1);
+  int64_t R = M * top_k;
+  TORCH_CHECK(topk_ids.size(0) == M, "moe_prep_rot_align_16: topk_ids.size(0) != M");
+  TORCH_CHECK((K % 128) == 0, "moe_prep_rot_align_16: K must be multiple of 128");
+  TORCH_CHECK(R <= 512 && num_local_experts <= 512 && num_local_experts > 0,
+              "moe_prep_rot_align_16: requires R<=512 and 1<=num_local_experts<=512, got R=",
+              R, " E_loc=", num_local_experts);
+
+  auto x_c = x.contiguous();
+  auto ids_c = topk_ids.to(torch::kInt32).contiguous();
+  const uint32_t* sign_ptr = nullptr;
+  torch::Tensor sign_c;
+  if (sign_in.has_value()) {
+    TORCH_CHECK(sign_in->is_cuda() && sign_in->element_size() == 4, "moe_prep_rot_align_16: invalid sign_in");
+    sign_c = sign_in->contiguous();
+    sign_ptr = reinterpret_cast<const uint32_t*>(sign_c.data_ptr());
+  }
+  const int32_t* emap_ptr = nullptr;
+  torch::Tensor emap_c;
+  if (expert_map.has_value()) {
+    TORCH_CHECK(expert_map->is_cuda(), "moe_prep_rot_align_16: expert_map must be CUDA");
+    emap_c = expert_map->to(torch::kInt32).contiguous();
+    TORCH_CHECK(emap_c.numel() >= global_num_experts, "moe_prep_rot_align_16: expert_map too small");
+    emap_ptr = emap_c.data_ptr<int32_t>();
+  }
+
+  c10::cuda::CUDAGuard device_guard(x_c.device());
+  auto opts = x_c.options();
+  int64_t num_blocks_k = K / 128;
+  int64_t max_dense = std::max<int64_t>(1, R / 3);
+  int64_t max_blocks = std::max<int64_t>(1, R);
+
+  auto a_i8 = torch::empty({M, K}, opts.dtype(torch::kInt8));
+  auto scale = torch::empty({M, num_blocks_k}, opts.dtype(torch::kFloat32));
+  auto s_tok = torch::empty({M}, opts.dtype(torch::kFloat32));
+  auto sorted_ids = torch::empty({max_blocks * 16}, opts.dtype(torch::kInt32));
+  auto expert_ids = torch::empty({max_blocks}, opts.dtype(torch::kInt32));
+  auto ntp = torch::zeros({1}, opts.dtype(torch::kInt32));
+  auto sparse_bids = torch::empty({max_blocks}, opts.dtype(torch::kInt32));
+  auto dense_bids = torch::empty({max_dense}, opts.dtype(torch::kInt32));
+  auto bucket_counts = torch::zeros({2}, opts.dtype(torch::kInt32));
+
+  if (M == 0 || R == 0) {
+    return {a_i8, scale, s_tok, sorted_ids, expert_ids, ntp, sparse_bids, dense_bids, bucket_counts};
+  }
+
+  float inv_sqrt_128 = static_cast<float>(1.0 / std::sqrt(128.0));
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  dim3 grid(static_cast<unsigned int>(M + 1));
+  dim3 block(640u);  // 20 warps
+
+  auto launch = [&](const auto* x_ptr) {
+    using InT = std::remove_const_t<std::remove_pointer_t<decltype(x_ptr)>>;
+    moe_prep_rot_align_16_kernel<InT><<<grid, block, 0, stream>>>(
+        x_ptr,
+        sign_ptr,
+        ids_c.data_ptr<int32_t>(),
+        emap_ptr,
+        a_i8.data_ptr<int8_t>(),
+        scale.data_ptr<float>(),
+        s_tok.data_ptr<float>(),
+        sorted_ids.data_ptr<int32_t>(),
+        expert_ids.data_ptr<int32_t>(),
+        ntp.data_ptr<int32_t>(),
+        sparse_bids.data_ptr<int32_t>(),
+        dense_bids.data_ptr<int32_t>(),
+        bucket_counts.data_ptr<int32_t>(),
+        K,
+        static_cast<int>(num_blocks_k),
+        static_cast<int>(R),
+        static_cast<int>(global_num_experts),
+        static_cast<int>(num_local_experts),
+        inv_sqrt_128);
+  };
+
+  if (x_c.scalar_type() == torch::kBFloat16) {
+    launch(reinterpret_cast<const __nv_bfloat16*>(x_c.data_ptr<at::BFloat16>()));
+  } else if (x_c.scalar_type() == torch::kFloat32) {
+    launch(x_c.data_ptr<float>());
+  } else if (x_c.scalar_type() == torch::kHalf) {
+    launch(reinterpret_cast<const __half*>(x_c.data_ptr<at::Half>()));
+  } else {
+    TORCH_CHECK(false, "moe_prep_rot_align_16: unsupported x dtype ", x_c.scalar_type());
+  }
+
+  return {a_i8, scale, s_tok, sorted_ids, expert_ids, ntp, sparse_bids, dense_bids, bucket_counts};
 }
 
 }  // namespace vllm_fitq
