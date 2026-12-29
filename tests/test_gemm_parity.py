@@ -1264,3 +1264,74 @@ def test_moe_mixed_fused_mid2_mid3_bf16_nonpow2_and_cuda_graph(
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(g_out, out_fused)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("K,N", [(2048, 304), (1152, 320)])
+def test_moe_hybrid16_dag_multilayer_cuda_graph_parity(K: int, N: int):
+    """Verify concurrent sparse16 (valid_cnt<=2) || mma16 (valid_cnt>=3) DAG across W13 (split4) and W2 (mma16x128) + 40-layer CUDAGraph."""
+    device = torch.device("cuda")
+    E, top_k = 12, 6
+    # Deterministic Zipf-like routing covering valid_cnt = 1, 2, 3, 4, and 6 in the same batch!
+    counts_plan = [6, 4, 3, 2, 2, 1, 1, 1, 1, 1, 1, 1]  # sum = 24 slots -> M = 4
+    M = sum(counts_plan) // top_k
+    flat_ids_list: list[int] = []
+    for e_idx, cnt in enumerate(counts_plan):
+        flat_ids_list.extend([e_idx] * cnt)
+    topk_ids = torch.tensor(flat_ids_list, dtype=torch.int32).view(M, top_k)
+
+    g = torch.Generator(device="cpu").manual_seed(3500 + K + N)
+    codes = ("fq2p5", "fq3")
+    expert_kinds = [codes[e % 2] for e in range(E)]
+    s_row = (0.03 + 0.07 * torch.rand((E, N), generator=g, dtype=torch.float32)).to(device)
+    x = torch.randn((M, K), generator=g, dtype=torch.bfloat16).to(device)
+    sign_in = torch.randint(-(1 << 31), (1 << 31) - 1, (K // 32,), generator=g, dtype=torch.int32).to(device)
+    a_i8, scale, s_tok, _ = ops.rot_a8_quant(x, sign_in, rot_in=128, a8_block_size=128)
+    topk_weights = torch.softmax(torch.randn((M, top_k), generator=g), dim=-1).to(device)
+    sids_16, eids_16, ntp_16 = _build_aligned_moe_blocks(topk_ids, E, 16, device)
+    sids_4, eids_4, ntp_4 = _build_aligned_moe_blocks(topk_ids, E, 4, device)
+
+    parts, offs, cids = [], [], []
+    off = 0
+    for kind in expert_kinds:
+        sp = CODE_SPECS[kind]
+        st = torch.randint(-(1 << 31), (1 << 31) - 1, (K // 16, N // 16, sp.W), generator=g, dtype=torch.int32).to(device)
+        parts.append(st.reshape(-1))
+        offs.append(off)
+        off += st.numel()
+        cids.append(sp.code_id)
+    streams_flat = torch.cat(parts, dim=0)
+    t_off = torch.tensor(offs, device=device, dtype=torch.int64)
+    t_cid = torch.tensor(cids, device=device, dtype=torch.int32)
+    mask = (1 << CODE_SPECS["fq2p5"].code_id) | (1 << CODE_SPECS["fq3"].code_id)
+    units = [1.0] * 15
+    for cname in codes:
+        sp = CODE_SPECS[cname]
+        units[sp.code_id] = float(torch.tensor([sp.default_unit_hex], dtype=torch.int32).view(torch.float32).item())
+
+    out_ref = torch.zeros((M * top_k, N), device=device, dtype=torch.float32)
+    ops.moe_packed_gemm_mixed_fused_into(
+        out_ref, a_i8, scale, s_tok, streams_flat, t_off, t_cid, s_row,
+        sids_4, eids_4, ntp_4, topk_weights.view(-1), M, top_k, top_k, 4, mask, units, 128,
+    )
+    out_h16 = torch.zeros_like(out_ref)
+    ops.moe_packed_gemm_mixed_fused_into(
+        out_h16, a_i8, scale, s_tok, streams_flat, t_off, t_cid, s_row,
+        sids_16, eids_16, ntp_16, topk_weights.view(-1), M, top_k, top_k, 16, mask, units, 128,
+    )
+    torch.testing.assert_close(out_h16, out_ref, rtol=1e-4, atol=1e-4)
+
+    # Multi-layer (40 consecutive calls) CUDA Graph capture & replay with shared aux stream/events.
+    g_out = torch.zeros_like(out_ref)
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph):
+        for _ in range(40):
+            ops.moe_packed_gemm_mixed_fused_into(
+                g_out, a_i8, scale, s_tok, streams_flat, t_off, t_cid, s_row,
+                sids_16, eids_16, ntp_16, topk_weights.view(-1), M, top_k, top_k, 16, mask, units, 128,
+            )
+    for _ in range(3):
+        graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(g_out, out_h16)

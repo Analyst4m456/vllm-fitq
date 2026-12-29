@@ -1099,17 +1099,12 @@ class FitqMoEMethod(FusedMoEMethodBase):
         has_ep = layer.expert_map is not None
 
         # Align routed token slots by expert without host synchronization (CUDA Graph safe).
-        # 3-tier roofline dispatch (validated on sm_80 across E=128..384):
-        #   slots <= E/3  : block_size=4  (Split-K/4W dp4a GEMV; eliminates Zipf serial stragglers)
-        #   slots <= 40*E : block_size=16 (BM=16xBN=128 INT8 MMA; avoids tail-expert padding under Zipf)
+        # 2-tier roofline dispatch (validated on sm_80 across E=128..384):
+        #   slots <= 40*E : block_size=16 (concurrent sparse16 dp4a || mma16x32_split4/mma16x128 DAG;
+        #                   beats bs=4 across M=1,6,8,12,18,24,32,48 with zero Zipf straggler tail)
         #   slots >  40*E : block_size=64 (BM=64xBN=128 INT8 MMA; full long-prefill weight reuse)
         routed_slots = M * top_k
-        if routed_slots <= layer.global_num_experts // 3:
-            block_size = 4
-        elif routed_slots <= 40 * layer.global_num_experts:
-            block_size = 16
-        else:
-            block_size = 64
+        block_size = 16 if routed_slots <= 40 * layer.global_num_experts else 64
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
             topk_ids,
             block_size,

@@ -123,6 +123,31 @@ int get_cached_sm_count(int device_idx) {
   return sm_count;
 }
 
+struct MoeAuxStreamState {
+  cudaStream_t stream = nullptr;
+  cudaEvent_t ev_fork = nullptr;
+  cudaEvent_t ev_join = nullptr;
+};
+
+MoeAuxStreamState& get_moe_aux_stream(int device_idx, cudaStream_t cur_stream) {
+  static MoeAuxStreamState states[64];
+  TORCH_CHECK(device_idx >= 0 && device_idx < 64, "Invalid CUDA device index: ", device_idx);
+  auto& st = states[device_idx];
+  if (st.stream == nullptr) {
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    cudaError_t cap_err = cudaStreamIsCapturing(cur_stream, &cap_status);
+    if (cap_err == cudaSuccess && cap_status == cudaStreamCaptureStatusNone) {
+      TORCH_CHECK(cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) == cudaSuccess,
+                  "moe: cudaStreamCreateWithFlags failed");
+      TORCH_CHECK(cudaEventCreateWithFlags(&st.ev_fork, cudaEventDisableTiming) == cudaSuccess,
+                  "moe: cudaEventCreateWithFlags(ev_fork) failed");
+      TORCH_CHECK(cudaEventCreateWithFlags(&st.ev_join, cudaEventDisableTiming) == cudaSuccess,
+                  "moe: cudaEventCreateWithFlags(ev_join) failed");
+    }
+  }
+  return st;
+}
+
 dim3 make_moe_grid3d(int num_n_ctas, int64_t num_blocks_max) {
   unsigned int gy = static_cast<unsigned int>(std::min<int64_t>(num_blocks_max, 65535));
   unsigned int gz = static_cast<unsigned int>((num_blocks_max + 65534) / 65535);
@@ -132,6 +157,10 @@ dim3 make_moe_grid3d(int num_n_ctas, int64_t num_blocks_max) {
 // ---- Ampere+ PTX helpers (guarded for sm_80+) ----
 __device__ __forceinline__ int moe_swz16(int r, int c) {
   return c ^ ((r >> 1) & 3);
+}
+
+__device__ __forceinline__ int moe_swz8(int r, int c) {
+  return c ^ (r & 7);
 }
 
 __device__ __forceinline__ int moe_swz2(int r, int c) {
@@ -271,6 +300,32 @@ __device__ __forceinline__ void compact_moe_slots_4(
   }
 }
 
+// Warp-0 16-lane ballot compaction for sparse blocks (1 <= valid_cnt <= 2) in block_size=16 hybrid dispatch.
+__device__ __forceinline__ void compact_moe_slots_16_le2(
+    int tid,
+    int m_base,
+    int num_valid_slots,
+    int a_row_div,
+    const int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ s_slots,
+    int32_t* __restrict__ s_arows,
+    int& s_valid_cnt) {
+  if (tid < 16) {
+    int32_t slot = sorted_token_ids[m_base + tid];
+    bool ok = (slot >= 0 && slot < num_valid_slots);
+    unsigned mask = __ballot_sync(0x0000FFFFu, ok);
+    int valid_cnt = __popc(mask);
+    if (tid == 0) {
+      s_valid_cnt = valid_cnt;
+    }
+    if (valid_cnt >= 1 && valid_cnt <= 2 && ok) {
+      int pos = __popc(mask & ((1u << tid) - 1u));
+      s_slots[pos] = slot;
+      s_arows[pos] = (a_row_div > 1) ? (slot / a_row_div) : slot;
+    }
+  }
+}
+
 // ============================================================================
 // 1. MoE Decode Packed A8 Kernel V4:
 //    Zero-SMEM Direct-LDG + 2-Stage Register Prefetch + hoisted a_row_ptr for
@@ -278,7 +333,7 @@ __device__ __forceinline__ void compact_moe_slots_4(
 //    fallback + kBlock4 fast-path + kSingleNt even/odd half-warp K-split +
 //    adaptive kSplits in {1, 2, 4} + tight L1-I-cache-resident mixed bands.
 // ============================================================================
-template <int CodeId, int kSplits, int MaxSlots, bool ExactSlots, bool kSingleNt, bool kIsMixed>
+template <int CodeId, int kSplits, int MaxSlots, bool ExactSlots, bool kSingleNt, bool kIsMixed, bool kFastB128, int kRedSlots = 4>
 __device__ __forceinline__ void moe_packed_gemv_chunk(
     const uint4* __restrict__ a_u4,
     const float* __restrict__ scale,
@@ -335,8 +390,9 @@ __device__ __forceinline__ void moe_packed_gemv_chunk(
     };
 
     // Fast path: standard Block-128 (kt_per_kb == 8) with whole-kb splits -> continuous register prefetch.
+    // When kFastB128 is true (guaranteed by host launch), compile away the fallback loop (~45% smaller I-cache).
     bool whole_kb = (kSplits == 1) || (num_kb >= kSplits);
-    if (whole_kb && kt_per_kb == 8) {
+    if (kFastB128 || (whole_kb && kt_per_kb == 8)) {
       int kb_start = (kSplits == 1) ? 0 : ((split_id * num_kb) / kSplits);
       int kb_end = (kSplits == 1) ? num_kb : (((split_id + 1) * num_kb) / kSplits);
       if (kb_start < kb_end) {
@@ -372,7 +428,7 @@ __device__ __forceinline__ void moe_packed_gemv_chunk(
               blk_acc[0] = d;
               raw_cur = raw_nxt;
             };
-            if constexpr (kIsMixed) {
+            if constexpr (kIsMixed && kRedSlots > 2) {
 #pragma unroll 2
               for (int sub = 0; sub < kSubCount; ++sub) step_m1(sub);
             } else {
@@ -470,7 +526,7 @@ __device__ __forceinline__ void moe_packed_gemv_chunk(
           }
         }
       }
-    } else {
+    } else if constexpr (!kFastB128) {
       // Unified single-instance fallback for non-block128 or sub-kb split-K (0 code duplication).
       int num_kt = num_kb * kt_per_kb;
       int kt_start, kt_end;
@@ -560,7 +616,7 @@ __device__ __forceinline__ void moe_packed_gemv_chunk(
     if (!kSingleNt || half_id == 0) {
 #pragma unroll
       for (int i = 0; i < MaxSlots; ++i) {
-        smem_red[(warp_id * 4 + i) * kRedStride + red_col] = acc_f[i];
+        smem_red[(warp_id * kRedSlots + i) * kRedStride + red_col] = acc_f[i];
       }
     }
     __syncthreads();
@@ -571,13 +627,13 @@ __device__ __forceinline__ void moe_packed_gemv_chunk(
           float sum;
           if constexpr (kSplits == 2) {
             int base_w = warp_id;  // split_id == 0 -> warp 0 (group 0) or warp 2 (group 1)
-            sum = smem_red[(base_w * 4 + i) * kRedStride + red_col]
-                + smem_red[((base_w + 1) * 4 + i) * kRedStride + red_col];
+            sum = smem_red[(base_w * kRedSlots + i) * kRedStride + red_col]
+                + smem_red[((base_w + 1) * kRedSlots + i) * kRedStride + red_col];
           } else {
-            sum = smem_red[(0 * 4 + i) * kRedStride + red_col]
-                + smem_red[(1 * 4 + i) * kRedStride + red_col]
-                + smem_red[(2 * 4 + i) * kRedStride + red_col]
-                + smem_red[(3 * 4 + i) * kRedStride + red_col];
+            sum = smem_red[(0 * kRedSlots + i) * kRedStride + red_col]
+                + smem_red[(1 * kRedSlots + i) * kRedStride + red_col]
+                + smem_red[(2 * kRedSlots + i) * kRedStride + red_col]
+                + smem_red[(3 * kRedSlots + i) * kRedStride + red_col];
           }
           int32_t slot = s_slots[slot_off + i];
           int32_t arow = s_arows[slot_off + i];
@@ -590,7 +646,7 @@ __device__ __forceinline__ void moe_packed_gemv_chunk(
   }
 }
 
-template <int CodeId, int kSplits, bool kSingleNt, bool kIsMixed>
+template <int CodeId, int kSplits, bool kSingleNt, bool kIsMixed, bool kFastB128>
 __device__ __forceinline__ void moe_packed_gemv_dispatch_slots(
     const uint4* __restrict__ a_u4,
     const float* __restrict__ scale,
@@ -623,19 +679,19 @@ __device__ __forceinline__ void moe_packed_gemv_dispatch_slots(
   int64_t kt_stride = static_cast<int64_t>(num_nt) * T::kW;
   const uint32_t* nt_base_ptr = exp_streams + static_cast<int64_t>(nt_clamped) * T::kW;
   if (chunk_cnt == 1) {
-    moe_packed_gemv_chunk<CodeId, kSplits, 1, true, kSingleNt, kIsMixed>(
+    moe_packed_gemv_chunk<CodeId, kSplits, 1, true, kSingleNt, kIsMixed, kFastB128>(
         a_u4, scale, s_tok, nt_base_ptr, topk_weights, out_ptr, out_dtype_code,
         s_slots, s_arows, smem_red, slot_off, chunk_cnt, N, num_kb, kt_per_kb,
         k_u4_stride, kt_stride, warp_id, split_id, lane, half_id, r,
         warp_has_nt, active_lane, n_row, rs);
   } else if (chunk_cnt == 2) {
-    moe_packed_gemv_chunk<CodeId, kSplits, 2, true, kSingleNt, kIsMixed>(
+    moe_packed_gemv_chunk<CodeId, kSplits, 2, true, kSingleNt, kIsMixed, kFastB128>(
         a_u4, scale, s_tok, nt_base_ptr, topk_weights, out_ptr, out_dtype_code,
         s_slots, s_arows, smem_red, slot_off, chunk_cnt, N, num_kb, kt_per_kb,
         k_u4_stride, kt_stride, warp_id, split_id, lane, half_id, r,
         warp_has_nt, active_lane, n_row, rs);
   } else {
-    moe_packed_gemv_chunk<CodeId, kSplits, 4, false, kSingleNt, kIsMixed>(
+    moe_packed_gemv_chunk<CodeId, kSplits, 4, false, kSingleNt, kIsMixed, kFastB128>(
         a_u4, scale, s_tok, nt_base_ptr, topk_weights, out_ptr, out_dtype_code,
         s_slots, s_arows, smem_red, slot_off, chunk_cnt, N, num_kb, kt_per_kb,
         k_u4_stride, kt_stride, warp_id, split_id, lane, half_id, r,
@@ -643,8 +699,150 @@ __device__ __forceinline__ void moe_packed_gemv_dispatch_slots(
   }
 }
 
+template <int CodeId, int kSplits, bool kSingleNt, bool kIsMixed>
+__device__ __forceinline__ void moe_packed_gemv_dispatch_sparse2(
+    const uint4* __restrict__ a_u4,
+    const float* __restrict__ scale,
+    const float* __restrict__ s_tok,
+    const uint32_t* __restrict__ exp_streams,
+    const float* __restrict__ topk_weights,
+    void* __restrict__ out_ptr,
+    int out_dtype_code,
+    const int32_t* __restrict__ s_slots,
+    const int32_t* __restrict__ s_arows,
+    float* __restrict__ smem_red,
+    int valid_cnt,
+    int N,
+    int num_kb,
+    int k_u4_stride,
+    int num_nt,
+    int nt_clamped,
+    int warp_id,
+    int split_id,
+    int lane,
+    int half_id,
+    int r,
+    bool warp_has_nt,
+    bool active_lane,
+    int n_row,
+    float rs) {
+  using T = FitqCodeTraits<CodeId>;
+  int64_t kt_stride = static_cast<int64_t>(num_nt) * T::kW;
+  const uint32_t* nt_base_ptr = exp_streams + static_cast<int64_t>(nt_clamped) * T::kW;
+  if (valid_cnt == 1) {
+    moe_packed_gemv_chunk<CodeId, kSplits, 1, true, kSingleNt, kIsMixed, true, 2>(
+        a_u4, scale, s_tok, nt_base_ptr, topk_weights, out_ptr, out_dtype_code,
+        s_slots, s_arows, smem_red, 0, 1, N, num_kb, 8,
+        k_u4_stride, kt_stride, warp_id, split_id, lane, half_id, r,
+        warp_has_nt, active_lane, n_row, rs);
+  } else {
+    moe_packed_gemv_chunk<CodeId, kSplits, 2, true, kSingleNt, kIsMixed, true, 2>(
+        a_u4, scale, s_tok, nt_base_ptr, topk_weights, out_ptr, out_dtype_code,
+        s_slots, s_arows, smem_red, 0, 2, N, num_kb, 8,
+        k_u4_stride, kt_stride, warp_id, split_id, lane, half_id, r,
+        warp_has_nt, active_lane, n_row, rs);
+  }
+}
+
+template <int CodeId, int kSplits>
+__global__ __launch_bounds__(128, 6)
+void moe_packed_gemv_sparse16_kernel(
+    const int8_t* __restrict__ a_i8,
+    const float* __restrict__ scale,
+    const float* __restrict__ s_tok,
+    const uint32_t* __restrict__ streams,
+    const int64_t* __restrict__ expert_stream_offsets,
+    const int32_t* __restrict__ expert_code_ids,
+    const float* __restrict__ s_row,
+    const int32_t* __restrict__ sorted_token_ids,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ num_tokens_post_padded,
+    const float* __restrict__ topk_weights,
+    void* __restrict__ out_ptr,
+    int out_dtype_code,
+    int E,
+    int N,
+    int K,
+    int num_kb,
+    int num_valid_slots,
+    int a_row_div,
+    int num_blocks_max,
+    float unit) {
+  using T = FitqCodeTraits<CodeId>;
+  constexpr bool kSingleNt = (T::kW >= 16);
+  constexpr int kGroups = 4 / kSplits;
+  constexpr int kRedStride = kSingleNt ? 16 : 32;
+  constexpr int kRedElems = (kSplits > 1) ? (4 * 2 * kRedStride) : 1;
+
+  int bid_n = static_cast<int>(blockIdx.x);
+  int bid_m = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
+  if (bid_m >= num_blocks_max) return;
+
+  int m_base = bid_m * 16;
+  if (m_base >= num_tokens_post_padded[0]) return;
+
+  int expert_id = expert_ids[bid_m];
+  if (expert_id < 0 || expert_id >= E) return;
+  if (expert_code_ids != nullptr && expert_code_ids[expert_id] != CodeId) return;
+
+  int tid = threadIdx.x;
+  __shared__ int32_t s_slots[2];
+  __shared__ int32_t s_arows[2];
+  __shared__ int s_valid_cnt;
+  __shared__ float smem_red[kRedElems];
+
+  compact_moe_slots_16_le2(
+      tid, m_base, num_valid_slots, a_row_div,
+      sorted_token_ids, s_slots, s_arows, s_valid_cnt);
+  __syncthreads();
+  int valid_cnt = s_valid_cnt;
+  if (valid_cnt == 0 || valid_cnt > 2) return;
+
+  int warp_id = tid >> 5;
+  int group_id = (kSplits == 1) ? warp_id : ((kSplits == 2) ? (warp_id >> 1) : 0);
+  int split_id = (kSplits == 1) ? 0 : ((kSplits == 2) ? (warp_id & 1) : warp_id);
+  int lane = tid & 31;
+  int half_id = lane >> 4;
+  int r = lane & 15;
+
+  int num_nt = N >> 4;
+  bool warp_has_nt;
+  int nt_clamped;
+  bool active_lane;
+  if constexpr (kSingleNt) {
+    int my_nt = bid_n * kGroups + group_id;
+    warp_has_nt = (my_nt < num_nt);
+    nt_clamped = warp_has_nt ? my_nt : 0;
+    active_lane = warp_has_nt && (half_id == 0);
+  } else {
+    int nt0 = (bid_n * kGroups + group_id) << 1;
+    warp_has_nt = (nt0 < num_nt);
+    nt_clamped = (nt0 + half_id < num_nt) ? (nt0 + half_id) : (warp_has_nt ? nt0 : 0);
+    active_lane = warp_has_nt && ((nt0 + half_id) < num_nt);
+  }
+  int n_row = (nt_clamped << 4) + r;
+
+  int64_t num_kt = K >> 4;
+  int64_t kt_stride = static_cast<int64_t>(num_nt) * T::kW;
+  const uint32_t* exp_streams =
+      (expert_stream_offsets != nullptr)
+          ? (streams + expert_stream_offsets[expert_id])
+          : (streams + static_cast<int64_t>(expert_id) * num_kt * kt_stride);
+
+  const float* exp_srow = s_row + static_cast<int64_t>(expert_id) * N;
+  float rs = ((kSplits == 1 || split_id == 0) && active_lane) ? (exp_srow[n_row] * unit) : 0.0f;
+  const uint4* a_u4 = reinterpret_cast<const uint4*>(a_i8);
+  int k_u4_stride = K >> 4;
+
+  moe_packed_gemv_dispatch_sparse2<CodeId, kSplits, kSingleNt, false>(
+      a_u4, scale, s_tok, exp_streams, topk_weights, out_ptr, out_dtype_code,
+      s_slots, s_arows, smem_red, valid_cnt, N, num_kb,
+      k_u4_stride, num_nt, nt_clamped, warp_id, split_id, lane, half_id, r,
+      warp_has_nt, active_lane, n_row, rs);
+}
+
 template <int CodeId, int kSplits, bool kBlock4>
-__global__ __launch_bounds__(128, kBlock4 ? 5 : 4)
+__global__ __launch_bounds__(128, kBlock4 ? 6 : 4)
 void moe_packed_gemv_kernel(
     const int8_t* __restrict__ a_i8,
     const float* __restrict__ scale,
@@ -737,7 +935,7 @@ void moe_packed_gemv_kernel(
     __syncthreads();
     int valid_cnt = s_valid_cnt;
     if (valid_cnt == 0) return;
-    moe_packed_gemv_dispatch_slots<CodeId, kSplits, kSingleNt, false>(
+    moe_packed_gemv_dispatch_slots<CodeId, kSplits, kSingleNt, false, true>(
         a_u4, scale, s_tok, exp_streams, topk_weights, out_ptr, out_dtype_code,
         s_slots, s_arows, smem_red, 0, valid_cnt, N, num_kb, kt_per_kb,
         k_u4_stride, num_nt, nt_clamped, warp_id, split_id, lane, half_id, r,
@@ -757,7 +955,7 @@ void moe_packed_gemv_kernel(
 
       for (int v0 = 0; v0 < valid_cnt; v0 += 4) {
         int cnt = min(4, valid_cnt - v0);
-        moe_packed_gemv_dispatch_slots<CodeId, kSplits, kSingleNt, false>(
+        moe_packed_gemv_dispatch_slots<CodeId, kSplits, kSingleNt, false, false>(
             a_u4, scale, s_tok, exp_streams, topk_weights, out_ptr, out_dtype_code,
             s_slots, s_arows, smem_red, v0, cnt, N, num_kb, kt_per_kb,
             k_u4_stride, num_nt, nt_clamped, warp_id, split_id, lane, half_id, r,
@@ -823,8 +1021,10 @@ __host__ __device__ __forceinline__ constexpr bool moe_band_is_single_nt() {
 
 template <int BandId, bool kBlock4>
 __host__ __device__ __forceinline__ constexpr int moe_band_gemv_min_blocks() {
-  if constexpr (BandId == BAND_MID2 || BandId == BAND_MID3 || BandId == BAND_HI3) {
-    return kBlock4 ? 5 : 4;
+  if constexpr (BandId == BAND_MID2) {
+    return kBlock4 ? 6 : 4;
+  } else if constexpr (BandId == BAND_MID3 || BandId == BAND_HI3) {
+    return kBlock4 ? 6 : 4;
   } else if constexpr (BandId == BAND_CORE4) {
     return kBlock4 ? 5 : 3;
   } else if constexpr (BandId == BAND_MID8) {
@@ -834,14 +1034,133 @@ __host__ __device__ __forceinline__ constexpr int moe_band_gemv_min_blocks() {
   }
 }
 
+template <int BandId, int kSplits>
+__global__ __launch_bounds__(128, (BandId == BAND_CORE4) ? 5 : 6)
+void moe_packed_gemv_sparse16_mixed_band_kernel(
+    const int8_t* __restrict__ a_i8,
+    const float* __restrict__ scale,
+    const float* __restrict__ s_tok,
+    const uint32_t* __restrict__ streams_flat,
+    const int64_t* __restrict__ expert_stream_offsets,
+    const int32_t* __restrict__ expert_code_ids,
+    const float* __restrict__ s_row,
+    const int32_t* __restrict__ sorted_token_ids,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ num_tokens_post_padded,
+    const float* __restrict__ topk_weights,
+    void* __restrict__ out_ptr,
+    int out_dtype_code,
+    int E,
+    int N,
+    int K,
+    int num_kb,
+    int num_valid_slots,
+    int a_row_div,
+    int num_blocks_max,
+    FitqCodeUnits units) {
+  constexpr bool kSingleNt = moe_band_is_single_nt<BandId>();
+  constexpr int kGroups = 4 / kSplits;
+  constexpr int kRedStride = kSingleNt ? 16 : 32;
+  constexpr int kRedElems = (kSplits > 1) ? (4 * 2 * kRedStride) : 1;
+
+  int bid_n = static_cast<int>(blockIdx.x);
+  int bid_m = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
+  if (bid_m >= num_blocks_max) return;
+
+  int m_base = bid_m * 16;
+  if (m_base >= num_tokens_post_padded[0]) return;
+
+  int expert_id = expert_ids[bid_m];
+  if (expert_id < 0 || expert_id >= E) return;
+
+  int cid = expert_code_ids[expert_id];
+  if (cid < 0 || cid >= 15 || ((moe_band_mask<BandId>() & (1u << cid)) == 0u)) return;
+
+  int tid = threadIdx.x;
+  __shared__ int32_t s_slots[2];
+  __shared__ int32_t s_arows[2];
+  __shared__ int s_valid_cnt;
+  __shared__ float smem_red[kRedElems];
+
+  compact_moe_slots_16_le2(
+      tid, m_base, num_valid_slots, a_row_div,
+      sorted_token_ids, s_slots, s_arows, s_valid_cnt);
+  __syncthreads();
+  int valid_cnt = s_valid_cnt;
+  if (valid_cnt == 0 || valid_cnt > 2) return;
+
+  int warp_id = tid >> 5;
+  int group_id = (kSplits == 1) ? warp_id : ((kSplits == 2) ? (warp_id >> 1) : 0);
+  int split_id = (kSplits == 1) ? 0 : ((kSplits == 2) ? (warp_id & 1) : warp_id);
+  int lane = tid & 31;
+  int half_id = lane >> 4;
+  int r = lane & 15;
+
+  int num_nt = N >> 4;
+  int my_nt = bid_n * kGroups + group_id;
+  bool warp_has_nt = (my_nt < num_nt);
+  int nt_clamped = warp_has_nt ? my_nt : 0;
+  bool active_lane = warp_has_nt && (half_id == 0);
+  int n_row = (nt_clamped << 4) + r;
+
+  const uint32_t* exp_streams = streams_flat + expert_stream_offsets[expert_id];
+  const float* exp_srow = s_row + static_cast<int64_t>(expert_id) * N;
+  float srow_val = ((kSplits == 1 || split_id == 0) && active_lane) ? exp_srow[n_row] : 0.0f;
+  const uint4* a_u4 = reinterpret_cast<const uint4*>(a_i8);
+  int k_u4_stride = K >> 4;
+
+#define FITQ_SPARSE_CASE(CODE_ID)                                                  \
+  case CODE_ID:                                                                    \
+    moe_packed_gemv_dispatch_sparse2<CODE_ID, kSplits, kSingleNt, true>(           \
+        a_u4, scale, s_tok, exp_streams, topk_weights, out_ptr, out_dtype_code,    \
+        s_slots, s_arows, smem_red, valid_cnt, N, num_kb,                          \
+        k_u4_stride, num_nt, nt_clamped, warp_id, split_id, lane, half_id, r,      \
+        warp_has_nt, active_lane, n_row, srow_val * units.u[CODE_ID]);             \
+    break
+
+  if constexpr (BandId == BAND_MID2) {
+    switch (cid) {
+      FITQ_SPARSE_CASE(FQ2P5);
+      FITQ_SPARSE_CASE(FQ3);
+      default: break;
+    }
+  } else if constexpr (BandId == BAND_MID3) {
+    switch (cid) {
+      FITQ_SPARSE_CASE(FQ2P5);
+      FITQ_SPARSE_CASE(FQ3);
+      FITQ_SPARSE_CASE(FQ3P5);
+      default: break;
+    }
+  } else if constexpr (BandId == BAND_CORE4) {
+    switch (cid) {
+      FITQ_SPARSE_CASE(FQ2);
+      FITQ_SPARSE_CASE(FQ3);
+      FITQ_SPARSE_CASE(FQ3P5);
+      FITQ_SPARSE_CASE(FQ4);
+      default: break;
+    }
+  } else {  // BAND_HI3
+    switch (cid) {
+      FITQ_SPARSE_CASE(FQ3P5);
+      FITQ_SPARSE_CASE(FQ4);
+      FITQ_SPARSE_CASE(FQ4P5);
+      default: break;
+    }
+  }
+
+#undef FITQ_SPARSE_CASE
+}
+
 int choose_moe_gemv_splits(
     int64_t K, int num_kb, int64_t num_nt, int64_t grid_blocks, bool single_nt, int sm_count) {
   int64_t n_ctas_k1 = single_nt ? ((num_nt + 3) / 4) : ((num_nt + 7) / 8);
-  if (K >= 2048 && (grid_blocks * n_ctas_k1 < static_cast<int64_t>(sm_count) * 4)) {
+  int64_t total_ctas_k1 = grid_blocks * n_ctas_k1;
+  if (K >= 2048 && (total_ctas_k1 < static_cast<int64_t>(sm_count) * 4)) {
     return 4;
   }
-  if (K >= 2048 && ((num_kb & 1) == 0) &&
-      (n_ctas_k1 * 2 < static_cast<int64_t>(sm_count)) && (num_kb >= 8)) {
+  if (K >= 2048 && ((num_kb & 1) == 0) && (num_kb >= 8) &&
+      (total_ctas_k1 < static_cast<int64_t>(sm_count) * 10) &&
+      (n_ctas_k1 * 2 < static_cast<int64_t>(sm_count))) {
     return 2;
   }
   return 1;
@@ -932,7 +1251,7 @@ void moe_packed_gemv_mixed_band_kernel(
   auto run_band_chunk = [&](int slot_off, int chunk_cnt) {
 #define FITQ_MIXED_CASE(CODE_ID)                                                         \
     case CODE_ID:                                                                        \
-      moe_packed_gemv_dispatch_slots<CODE_ID, kSplits, kSingleNt, true>(                 \
+      moe_packed_gemv_dispatch_slots<CODE_ID, kSplits, kSingleNt, true, kBlock4>(        \
           a_u4, scale, s_tok, exp_streams, topk_weights, out_ptr, out_dtype_code,        \
           s_slots, s_arows, smem_red, slot_off, chunk_cnt, N, num_kb, kt_per_kb,         \
           k_u4_stride, num_nt, nt_clamped, warp_id, split_id, lane, half_id, r,          \
@@ -1490,23 +1809,23 @@ void moe_packed_gemm_mma64x128_kernel(
 }
 
 // ============================================================================
-// 2b. Small-M MoE INT8 Tensor Core MMA Kernel V4 (BM=16, BN=128, BK=64, 4W=128T):
+// 2b. Small-M MoE INT8 Tensor Core MMA Kernel V5 (BM=16, BN=128, BK=128, 4W=128T):
 //     Zero-smem.W Direct-LDG with 2-stage register prefetch, warp-private k32
 //     smem.B (moe_swz2 bank-conflict-free, __syncwarp()-only weight handoff),
-//     2-stage cp.async.cg A (6,272 B code-independent SMEM -> 4 CTAs/SM), plus
-//     single-launch fused mixed-code bands sharing prologue, SMEM, and epilogue.
+//     2-stage full-128T cp.async.cg BK=128 A (8,320 B SMEM -> 1 barrier/kb, 5 CTAs/SM),
+//     plus single-launch fused mixed-code bands sharing prologue, SMEM, and epilogue.
 // ============================================================================
 struct alignas(128) MoeMma16SmemV4 {
-  uint4 A[2][16][4];   // 2,048 B (offset 0, 128B aligned)
-  uint4 B[4][32][2];   // 4,096 B (offset 2,048, warp-private k32, moe_swz2)
+  uint4 A[2][16][8];   // 4,096 B (offset 0, 128B aligned, BK=128 moe_swz8)
+  uint4 B[4][32][2];   // 4,096 B (offset 4,096, warp-private k32, moe_swz2)
   int32_t s_slots[16]; //    64 B
   int32_t s_arows[16]; //    64 B
 };
 
-static_assert(sizeof(MoeMma16SmemV4) == 6272u &&
-                  (sizeof(MoeMma16SmemV4::A[0]) % 64u) == 0u &&
-                  (sizeof(MoeMma16SmemV4::A) % 64u) == 0u,
-              "MoeMma16SmemV4 must be 6,272 B with 64B-aligned A stages");
+static_assert(sizeof(MoeMma16SmemV4) == 8320u &&
+                  (sizeof(MoeMma16SmemV4::A[0]) % 128u) == 0u &&
+                  (sizeof(MoeMma16SmemV4::A) % 128u) == 0u,
+              "MoeMma16SmemV4 must be 8,320 B with 128B-aligned A stages");
 
 template <int CodeId>
 __device__ __forceinline__ void mma16x128_v4_kloop(
@@ -1515,10 +1834,10 @@ __device__ __forceinline__ void mma16x128_v4_kloop(
     const float* __restrict__ scale,
     const uint32_t* __restrict__ exp_streams,
     float acc_f[4][4],
-    bool a_thread,
-    uint32_t a_cp_smem0,
-    const int8_t* a_cp_gmem0,
-    int a_cp_bytes,
+    int tid,
+    uint32_t a128_cp_smem0,
+    const int8_t* a128_cp_gmem0,
+    int a128_cp_bytes,
     uint32_t a_ldm0,
     const uint32_t b_ldm[2],
     int warp_id,
@@ -1527,6 +1846,7 @@ __device__ __forceinline__ void mma16x128_v4_kloop(
     int b_swz,
     int nt_base,
     int num_nt,
+    int K,
     int num_kb,
     int k64_per_kb,
     int ar0_row,
@@ -1546,41 +1866,19 @@ __device__ __forceinline__ void mma16x128_v4_kloop(
       exp_streams + static_cast<int64_t>(half_id) * kt_stride + static_cast<int64_t>(my_nt[1]) * T::kW,
   };
 
-  auto issue_cp_async_A = [&](uint32_t a_stg_off, int k64_idx) {
+  auto issue_cp_async_A128 = [&](uint32_t a_stg_off, int kb_idx) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    if (a_thread) {
-      int64_t a_delta = static_cast<int64_t>(k64_idx) << 6;
-      const int8_t* src_a = (a_cp_bytes != 0) ? (a_cp_gmem0 + a_delta) : a_i8;
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                   :: "r"(a_cp_smem0 + a_stg_off), "l"(src_a), "r"(a_cp_bytes));
-    }
+    int64_t a_delta = static_cast<int64_t>(kb_idx) << 7;
+    const int8_t* src_a = (a128_cp_bytes != 0) ? (a128_cp_gmem0 + a_delta) : a_i8;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(a128_cp_smem0 + a_stg_off), "l"(src_a), "r"(a128_cp_bytes));
 #else
-    (void)a_stg_off; (void)k64_idx;
+    (void)a_stg_off; (void)kb_idx;
 #endif
   };
 
-  // Prologue: load A[0] (k64=0) + prefetch raw_cur (k32=0), sync A[0], then prefetch A[1] (k64=1).
-  issue_cp_async_A(0u, 0);
-  moe_cp_async_commit();
-
-  FitqRawTile<CodeId> raw_cur[2]{};
-#pragma unroll
-  for (int p = 0; p < 2; ++p) {
-    if (nt_valid[p]) {
-      raw_cur[p] = load_raw_tile_ldg<CodeId, true>(src_ptr[p], tile_r);
-      src_ptr[p] += kt_stride2;
-    }
-  }
-
-  moe_cp_async_wait<0>();
-  __syncthreads();
-
-  if (total_k64 > 1) {
-    issue_cp_async_A(kAStageBytes, 1);
-    moe_cp_async_commit();
-  }
-
   int32_t acc_i[4][4];
+  FitqRawTile<CodeId> raw_cur[2]{};
 
   auto do_k32 = [&](bool prefetch_nxt, uint32_t a_addr, auto zero_tag) {
     constexpr bool kZero = decltype(zero_tag)::value;
@@ -1646,27 +1944,35 @@ __device__ __forceinline__ void mma16x128_v4_kloop(
   };
 
   if (k64_per_kb == 2) {
-    // Standard Block-128 fast path: step0 uses A[0] with RZ init, step1 uses A[1] + FP32 flush.
-    for (int kb = 0; kb < num_kb; ++kb) {
-      int step0 = kb << 1;
+    // Standard Block-128 fast path: 2-stage BK=128 A (all 128T active, 1 __syncthreads()/kb).
+    issue_cp_async_A128(0u, 0);
+    moe_cp_async_commit();
 
-      // step0 (A[0]): k_sub=0 (RZ init) and k_sub=1.
-      do_k32(true, a_ldm0, std::true_type{});
-      do_k32(true, a_ldm0 ^ 32u, std::false_type{});
-
-      moe_cp_async_wait<0>();
-      __syncthreads();
-      if (kb + 1 < num_kb) {
-        issue_cp_async_A(0u, step0 + 2);
-        moe_cp_async_commit();
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      if (nt_valid[p]) {
+        raw_cur[p] = load_raw_tile_ldg<CodeId, true>(src_ptr[p], tile_r);
+        src_ptr[p] += kt_stride2;
       }
+    }
 
+    moe_cp_async_wait<0>();
+    __syncthreads();
+
+    if (num_kb > 1) {
+      issue_cp_async_A128(kAStageBytes, 1);
+      moe_cp_async_commit();
+    }
+
+    uint32_t a_cur_off = 0u;
+    for (int kb = 0; kb < num_kb; ++kb) {
+      uint32_t a_base = a_ldm0 + a_cur_off;
+      do_k32(true, a_base, std::true_type{});
+      do_k32(true, a_base ^ 32u, std::false_type{});
       float sc0 = (ar0_row >= 0) ? __ldg(scale + static_cast<int64_t>(ar0_row) * num_kb + kb) : 0.0f;
       float sc1 = (ar1_row >= 0) ? __ldg(scale + static_cast<int64_t>(ar1_row) * num_kb + kb) : 0.0f;
-
-      // step1 (A[1]): k_sub=0 and k_sub=1 + FP32 flush.
-      do_k32(true, a_ldm0 + kAStageBytes, std::false_type{});
-      do_k32(kb + 1 < num_kb, (a_ldm0 + kAStageBytes) ^ 32u, std::false_type{});
+      do_k32(true, a_base ^ 64u, std::false_type{});
+      do_k32(kb + 1 < num_kb, a_base ^ 96u, std::false_type{});
 
 #pragma unroll
       for (int ni = 0; ni < 4; ++ni) {
@@ -1679,12 +1985,58 @@ __device__ __forceinline__ void mma16x128_v4_kloop(
       if (kb + 1 < num_kb) {
         moe_cp_async_wait<0>();
         __syncthreads();
-        issue_cp_async_A(kAStageBytes, step0 + 3);
-        moe_cp_async_commit();
+        if (kb + 2 < num_kb) {
+          issue_cp_async_A128(a_cur_off, kb + 2);
+          moe_cp_async_commit();
+        }
+        a_cur_off ^= kAStageBytes;
       }
     }
   } else {
-    // General a8_block_size fallback (k64_per_kb != 2): compact single-instance k_sub loop.
+    // General a8_block_size fallback (k64_per_kb != 2): loads BK=64 into cols 0..3 with moe_swz8.
+    bool a_thread = (tid < 64);
+    int am64 = tid >> 2;
+    int ac64 = tid & 3;
+    int arow64 = a_thread ? smem.s_arows[am64] : -1;
+    uint32_t a64_smem0 = a_thread
+        ? static_cast<uint32_t>(__cvta_generic_to_shared(&smem.A[0][am64][moe_swz8(am64, ac64)]))
+        : 0u;
+    const int8_t* a64_gmem0 =
+        (arow64 >= 0) ? (a_i8 + static_cast<int64_t>(arow64) * K + (ac64 << 4)) : a_i8;
+    int a64_bytes = (arow64 >= 0) ? 16 : 0;
+
+    auto issue_cp_async_A64 = [&](uint32_t a_stg_off, int k64_idx) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+      if (a_thread) {
+        int64_t a_delta = static_cast<int64_t>(k64_idx) << 6;
+        const int8_t* src_a = (a64_bytes != 0) ? (a64_gmem0 + a_delta) : a_i8;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                     :: "r"(a64_smem0 + a_stg_off), "l"(src_a), "r"(a64_bytes));
+      }
+#else
+      (void)a_stg_off; (void)k64_idx;
+#endif
+    };
+
+    issue_cp_async_A64(0u, 0);
+    moe_cp_async_commit();
+
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      if (nt_valid[p]) {
+        raw_cur[p] = load_raw_tile_ldg<CodeId, true>(src_ptr[p], tile_r);
+        src_ptr[p] += kt_stride2;
+      }
+    }
+
+    moe_cp_async_wait<0>();
+    __syncthreads();
+
+    if (total_k64 > 1) {
+      issue_cp_async_A64(kAStageBytes, 1);
+      moe_cp_async_commit();
+    }
+
 #pragma unroll
     for (int ni = 0; ni < 4; ++ni) {
       acc_i[ni][0] = acc_i[ni][1] = acc_i[ni][2] = acc_i[ni][3] = 0;
@@ -1721,7 +2073,7 @@ __device__ __forceinline__ void mma16x128_v4_kloop(
         moe_cp_async_wait<0>();
         __syncthreads();
         if (step + 2 < total_k64) {
-          issue_cp_async_A(a_cur_off, step + 2);
+          issue_cp_async_A64(a_cur_off, step + 2);
           moe_cp_async_commit();
         }
         a_cur_off ^= kAStageBytes;
@@ -1787,7 +2139,7 @@ __device__ __forceinline__ void mma16x128_v4_epilogue(
 }
 
 template <int CodeId>
-__global__ __launch_bounds__(128, (CodeId == FQ5P5) ? 2 : 4)
+__global__ __launch_bounds__(128, (CodeId == FQ5P5) ? 2 : 5)
 void moe_packed_gemm_mma16x128_kernel(
     const int8_t* __restrict__ a_i8,
     const float* __restrict__ scale,
@@ -1810,7 +2162,8 @@ void moe_packed_gemm_mma16x128_kernel(
     int num_valid_slots,
     int a_row_div,
     int num_blocks_max,
-    float unit) {
+    float unit,
+    int min_valid_slots) {
   using T = FitqCodeTraits<CodeId>;
 
   int bid_n = static_cast<int>(blockIdx.x);
@@ -1826,6 +2179,7 @@ void moe_packed_gemm_mma16x128_kernel(
   constexpr int kBN = 128;
 
   __shared__ MoeMma16SmemV4 smem;
+  __shared__ int s_valid_cnt;
 
   int tid = threadIdx.x;   // 0..127
   int warp_id = tid >> 5;  // 0..3
@@ -1835,15 +2189,14 @@ void moe_packed_gemm_mma16x128_kernel(
 
   if (tid < kBM) {
     int32_t slot = sorted_token_ids[bid_m * kBM + tid];
-    if (slot >= 0 && slot < num_valid_slots) {
-      smem.s_slots[tid] = slot;
-      smem.s_arows[tid] = (a_row_div > 1) ? (slot / a_row_div) : slot;
-    } else {
-      smem.s_slots[tid] = -1;
-      smem.s_arows[tid] = -1;
-    }
+    bool ok = (slot >= 0 && slot < num_valid_slots);
+    unsigned mask = __ballot_sync(0x0000FFFFu, ok);
+    if (tid == 0) s_valid_cnt = __popc(mask);
+    smem.s_slots[tid] = ok ? slot : -1;
+    smem.s_arows[tid] = ok ? ((a_row_div > 1) ? (slot / a_row_div) : slot) : -1;
   }
   __syncthreads();
+  if (s_valid_cnt < min_valid_slots) return;
 
   int block_n = bid_n * kBN;
   int nt_base = block_n >> 4;
@@ -1858,20 +2211,18 @@ void moe_packed_gemm_mma16x128_kernel(
           : (streams + static_cast<int64_t>(expert_id) * num_kt * kt_stride);
   const float* exp_srow = s_row + static_cast<int64_t>(expert_id) * N;
 
-  bool a_thread = (tid < 64);
-  int am = tid >> 2;
-  int ac = tid & 3;
-  int arow_cp = a_thread ? smem.s_arows[am] : -1;
-  uint32_t a_cp_smem0 = a_thread
-      ? static_cast<uint32_t>(__cvta_generic_to_shared(&smem.A[0][am][moe_swz16(am, ac)]))
-      : 0u;
-  const int8_t* a_cp_gmem0 =
+  int am = tid >> 3;
+  int ac = tid & 7;
+  int arow_cp = smem.s_arows[am];
+  uint32_t a128_cp_smem0 =
+      static_cast<uint32_t>(__cvta_generic_to_shared(&smem.A[0][am][moe_swz8(am, ac)]));
+  const int8_t* a128_cp_gmem0 =
       (arow_cp >= 0) ? (a_i8 + static_cast<int64_t>(arow_cp) * K + (ac << 4)) : a_i8;
-  int a_cp_bytes = (arow_cp >= 0) ? 16 : 0;
+  int a128_cp_bytes = (arow_cp >= 0) ? 16 : 0;
 
   int a_r = lane & 15;
   int a_c0 = lane >> 4;
-  uint32_t a_ldm0 = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.A[0][a_r][moe_swz16(a_r, a_c0)]));
+  uint32_t a_ldm0 = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.A[0][a_r][moe_swz8(a_r, a_c0)]));
   uint32_t b_ldm[2];
 #pragma unroll
   for (int p = 0; p < 2; ++p) {
@@ -1895,9 +2246,9 @@ void moe_packed_gemm_mma16x128_kernel(
 
   mma16x128_v4_kloop<CodeId>(
       smem, a_i8, scale, exp_streams, acc_f,
-      a_thread, a_cp_smem0, a_cp_gmem0, a_cp_bytes, a_ldm0, b_ldm,
+      tid, a128_cp_smem0, a128_cp_gmem0, a128_cp_bytes, a_ldm0, b_ldm,
       warp_id, half_id, tile_r, b_swz, nt_base, num_nt,
-      num_kb, k64_per_kb, ar0_row, ar1_row);
+      K, num_kb, k64_per_kb, ar0_row, ar1_row);
 
   mma16x128_v4_epilogue(
       smem, acc_f, exp_srow, s_tok, topk_weights, out_ptr, out_dtype_code,
@@ -1905,7 +2256,7 @@ void moe_packed_gemm_mma16x128_kernel(
 }
 
 template <int BandId>
-__global__ __launch_bounds__(128, 4)
+__global__ __launch_bounds__(128, (BandId == BAND_MID2) ? 5 : 4)
 void moe_packed_gemm_mma16x128_mixed_band_kernel(
     const int8_t* __restrict__ a_i8,
     const float* __restrict__ scale,
@@ -1928,7 +2279,8 @@ void moe_packed_gemm_mma16x128_mixed_band_kernel(
     int num_valid_slots,
     int a_row_div,
     int num_blocks_max,
-    FitqCodeUnits units) {
+    FitqCodeUnits units,
+    int min_valid_slots) {
   int bid_n = static_cast<int>(blockIdx.x);
   int bid_m = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
   if (bid_m >= num_blocks_max) return;
@@ -1944,6 +2296,7 @@ void moe_packed_gemm_mma16x128_mixed_band_kernel(
   constexpr int kBN = 128;
 
   __shared__ MoeMma16SmemV4 smem;
+  __shared__ int s_valid_cnt;
 
   int tid = threadIdx.x;   // 0..127
   int warp_id = tid >> 5;  // 0..3
@@ -1953,15 +2306,14 @@ void moe_packed_gemm_mma16x128_mixed_band_kernel(
 
   if (tid < kBM) {
     int32_t slot = sorted_token_ids[bid_m * kBM + tid];
-    if (slot >= 0 && slot < num_valid_slots) {
-      smem.s_slots[tid] = slot;
-      smem.s_arows[tid] = (a_row_div > 1) ? (slot / a_row_div) : slot;
-    } else {
-      smem.s_slots[tid] = -1;
-      smem.s_arows[tid] = -1;
-    }
+    bool ok = (slot >= 0 && slot < num_valid_slots);
+    unsigned mask = __ballot_sync(0x0000FFFFu, ok);
+    if (tid == 0) s_valid_cnt = __popc(mask);
+    smem.s_slots[tid] = ok ? slot : -1;
+    smem.s_arows[tid] = ok ? ((a_row_div > 1) ? (slot / a_row_div) : slot) : -1;
   }
   __syncthreads();
+  if (s_valid_cnt < min_valid_slots) return;
 
   int block_n = bid_n * kBN;
   int nt_base = block_n >> 4;
@@ -1971,20 +2323,18 @@ void moe_packed_gemm_mma16x128_mixed_band_kernel(
   const uint32_t* exp_streams = streams_flat + expert_stream_offsets[expert_id];
   const float* exp_srow = s_row + static_cast<int64_t>(expert_id) * N;
 
-  bool a_thread = (tid < 64);
-  int am = tid >> 2;
-  int ac = tid & 3;
-  int arow_cp = a_thread ? smem.s_arows[am] : -1;
-  uint32_t a_cp_smem0 = a_thread
-      ? static_cast<uint32_t>(__cvta_generic_to_shared(&smem.A[0][am][moe_swz16(am, ac)]))
-      : 0u;
-  const int8_t* a_cp_gmem0 =
+  int am = tid >> 3;
+  int ac = tid & 7;
+  int arow_cp = smem.s_arows[am];
+  uint32_t a128_cp_smem0 =
+      static_cast<uint32_t>(__cvta_generic_to_shared(&smem.A[0][am][moe_swz8(am, ac)]));
+  const int8_t* a128_cp_gmem0 =
       (arow_cp >= 0) ? (a_i8 + static_cast<int64_t>(arow_cp) * K + (ac << 4)) : a_i8;
-  int a_cp_bytes = (arow_cp >= 0) ? 16 : 0;
+  int a128_cp_bytes = (arow_cp >= 0) ? 16 : 0;
 
   int a_r = lane & 15;
   int a_c0 = lane >> 4;
-  uint32_t a_ldm0 = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.A[0][a_r][moe_swz16(a_r, a_c0)]));
+  uint32_t a_ldm0 = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.A[0][a_r][moe_swz8(a_r, a_c0)]));
   uint32_t b_ldm[2];
 #pragma unroll
   for (int p = 0; p < 2; ++p) {
@@ -2015,9 +2365,9 @@ void moe_packed_gemm_mma16x128_mixed_band_kernel(
     code_unit = units.u[CODE_ID];                                                   \
     mma16x128_v4_kloop<CODE_ID>(                                                    \
         smem, a_i8, scale, exp_streams, acc_f,                                      \
-        a_thread, a_cp_smem0, a_cp_gmem0, a_cp_bytes, a_ldm0, b_ldm,                \
+        tid, a128_cp_smem0, a128_cp_gmem0, a128_cp_bytes, a_ldm0, b_ldm,            \
         warp_id, half_id, tile_r, b_swz, nt_base, num_nt,                           \
-        num_kb, k64_per_kb, ar0_row, ar1_row);                                      \
+        K, num_kb, k64_per_kb, ar0_row, ar1_row);                                   \
     break
 
   if constexpr (BandId == BAND_MID2) {
@@ -2055,6 +2405,540 @@ void moe_packed_gemm_mma16x128_mixed_band_kernel(
   mma16x128_v4_epilogue(
       smem, acc_f, exp_srow, s_tok, topk_weights, out_ptr, out_dtype_code,
       block_n, warp_n, gid, tid4, ar0_row, ar1_row, N, code_unit, centre_eff);
+}
+
+// ============================================================================
+// 2c. Barrier-Free Split-4 Small-M MoE INT8 MMA Kernel (BM=16, BN=32, BK=64, 4W=128T):
+//     Each of the 4 warps owns its own K-slice [kb_start, kb_end) and warp-private
+//     2-stage A[warp_id][2][16][4] + B[warp_id][32][2] -> ZERO __syncthreads() in K-loop!
+//     In the union epilogue, red[warp_id] overlays ONLY pipe.A[warp_id] (100% disjoint
+//     across warps), requiring a single __syncthreads() before 4-warp parallel reduction.
+//     Gives 4x finer wave granularity (72 CTAs/exp on W13) eliminating tail-wave cliffs.
+// ============================================================================
+struct alignas(128) MoeMma16x32Split4Smem {
+  union {
+    struct {
+      uint4 A[4][2][16][4];  // 8,192 B (offset 0, 2,048 B/warp, 64B-aligned stages)
+      uint4 B[4][32][2];     // 4,096 B (offset 8,192, warp-private k32, moe_swz2)
+    } pipe;
+    float red[4][4][4][32];  // 8,192 B ([warp_id][ni][q][lane], exact 2,048 B/warp overlay!)
+  } u;
+  int32_t s_slots[16];       //    64 B
+  int32_t s_arows[16];       //    64 B
+};
+
+static_assert(sizeof(MoeMma16x32Split4Smem) == 12416u &&
+                  sizeof(MoeMma16x32Split4Smem::u.pipe.A[0]) == sizeof(MoeMma16x32Split4Smem::u.red[0]) &&
+                  (sizeof(MoeMma16x32Split4Smem::u.pipe.A[0][0]) % 64u) == 0u,
+              "MoeMma16x32Split4Smem invariant violated");
+
+bool use_mma16x32_split4(
+    int64_t K, int num_kb, int k64_per_kb, int64_t grid_blocks, int sm_count) {
+  return (k64_per_kb == 2) && (num_kb >= 4) && (K >= 2048) &&
+         (grid_blocks <= static_cast<int64_t>(sm_count) * 3);
+}
+
+bool use_moe_hybrid16(int num_kb, int k64_per_kb, int64_t grid_blocks, int sm_count) {
+  return (k64_per_kb == 2) && (num_kb >= 1) &&
+         (grid_blocks <= static_cast<int64_t>(sm_count) * 3);
+}
+
+template <int CodeId>
+__device__ __forceinline__ void mma16x32_split4_kloop(
+    MoeMma16x32Split4Smem& smem,
+    const int8_t* __restrict__ a_i8,
+    const float* __restrict__ scale,
+    const uint32_t* __restrict__ exp_streams,
+    float acc_f[4][4],
+    uint32_t a_cp_smem0,
+    const int8_t* a_cp_gmem0,
+    const int8_t* a_cp_gmem1,
+    int a_cp_bytes0,
+    int a_cp_bytes1,
+    uint32_t a_ldm0,
+    const uint32_t b_ldm[2],
+    int warp_id,
+    int half_id,
+    int tile_r,
+    int b_swz,
+    int nt_base,
+    int num_nt,
+    int num_kb,
+    int ar0_row,
+    int ar1_row) {
+  using T = FitqCodeTraits<CodeId>;
+
+  constexpr uint32_t kAStageBytes = static_cast<uint32_t>(sizeof(smem.u.pipe.A[0][0]));
+  int kb_start = (warp_id * num_kb) >> 2;
+  int kb_end = ((warp_id + 1) * num_kb) >> 2;
+  if (kb_start >= kb_end) return;
+
+  int my_nt[2] = {nt_base, nt_base + 1};
+  bool nt_valid[2] = {my_nt[0] < num_nt, my_nt[1] < num_nt};
+  int64_t kt_stride = static_cast<int64_t>(num_nt) * T::kW;
+  int64_t kt_stride2 = kt_stride << 1;
+  int kt_start = kb_start << 3;
+  const uint32_t* src_ptr[2] = {
+      exp_streams + static_cast<int64_t>(kt_start + half_id) * kt_stride + static_cast<int64_t>(my_nt[0]) * T::kW,
+      exp_streams + static_cast<int64_t>(kt_start + half_id) * kt_stride + static_cast<int64_t>(my_nt[1]) * T::kW,
+  };
+
+  // Every lane loads 2 16B chunks (rows gid and gid+8; moe_swz16(gid+8, ac) == moe_swz16(gid, ac) -> +512B!).
+  auto issue_cp_async_A = [&](uint32_t a_stg_off, int k64_idx) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    int64_t a_delta = static_cast<int64_t>(k64_idx) << 6;
+    const int8_t* s0 = (a_cp_bytes0 != 0) ? (a_cp_gmem0 + a_delta) : a_i8;
+    const int8_t* s1 = (a_cp_bytes1 != 0) ? (a_cp_gmem1 + a_delta) : a_i8;
+    uint32_t d0 = a_cp_smem0 + a_stg_off;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(d0), "l"(s0), "r"(a_cp_bytes0));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(d0 + 512u), "l"(s1), "r"(a_cp_bytes1));
+#else
+    (void)a_stg_off; (void)k64_idx;
+#endif
+  };
+
+  issue_cp_async_A(0u, kb_start << 1);
+  moe_cp_async_commit();
+
+  FitqRawTile<CodeId> raw_cur[2]{};
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    if (nt_valid[p]) {
+      raw_cur[p] = load_raw_tile_ldg<CodeId, true>(src_ptr[p], tile_r);
+      src_ptr[p] += kt_stride2;
+    }
+  }
+
+  moe_cp_async_wait<0>();
+  __syncwarp();
+
+  issue_cp_async_A(kAStageBytes, (kb_start << 1) + 1);
+  moe_cp_async_commit();
+
+  int32_t acc_i[4][4];
+
+  auto do_k32 = [&](bool prefetch_nxt, uint32_t a_addr, auto zero_tag) {
+    constexpr bool kZero = decltype(zero_tag)::value;
+    FitqRawTile<CodeId> raw_nxt[2]{};
+    if (prefetch_nxt) {
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        if (nt_valid[p]) {
+          raw_nxt[p] = load_raw_tile_ldg<CodeId, true>(src_ptr[p], tile_r);
+          src_ptr[p] += kt_stride2;
+        }
+      }
+    }
+
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      uint4 out_b;
+      if (nt_valid[p]) {
+        uint32_t q4[4];
+        decode_raw_tile_shfl<CodeId, true, 0xFFFFFFFFu>(raw_cur[p], tile_r, q4);
+        out_b = make_uint4(q4[0], q4[1], q4[2], q4[3]);
+      } else {
+        out_b = make_uint4(0u, 0u, 0u, 0u);
+      }
+      smem.u.pipe.B[warp_id][(p << 4) + tile_r][b_swz] = out_b;
+    }
+    __syncwarp();
+
+    uint32_t bf[2][4];
+    moe_ldmatrix_x4_addr(bf[0][0], bf[0][1], bf[0][2], bf[0][3], b_ldm[0]);
+    moe_ldmatrix_x4_addr(bf[1][0], bf[1][1], bf[1][2], bf[1][3], b_ldm[1]);
+    __syncwarp();
+    uint32_t ab[4];
+    moe_ldmatrix_x4_addr(ab[0], ab[1], ab[2], ab[3], a_addr);
+
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      if constexpr (kZero) {
+        moe_mma_m16n8k32_s8_zero(
+            acc_i[2 * p + 0][0], acc_i[2 * p + 0][1],
+            acc_i[2 * p + 0][2], acc_i[2 * p + 0][3],
+            ab[0], ab[1], ab[2], ab[3], bf[p][0], bf[p][1]);
+        moe_mma_m16n8k32_s8_zero(
+            acc_i[2 * p + 1][0], acc_i[2 * p + 1][1],
+            acc_i[2 * p + 1][2], acc_i[2 * p + 1][3],
+            ab[0], ab[1], ab[2], ab[3], bf[p][2], bf[p][3]);
+      } else {
+        moe_mma_m16n8k32_s8(
+            acc_i[2 * p + 0][0], acc_i[2 * p + 0][1],
+            acc_i[2 * p + 0][2], acc_i[2 * p + 0][3],
+            ab[0], ab[1], ab[2], ab[3], bf[p][0], bf[p][1]);
+        moe_mma_m16n8k32_s8(
+            acc_i[2 * p + 1][0], acc_i[2 * p + 1][1],
+            acc_i[2 * p + 1][2], acc_i[2 * p + 1][3],
+            ab[0], ab[1], ab[2], ab[3], bf[p][2], bf[p][3]);
+      }
+    }
+
+    if (prefetch_nxt) {
+      raw_cur[0] = raw_nxt[0];
+      raw_cur[1] = raw_nxt[1];
+    }
+  };
+
+  for (int kb = kb_start; kb < kb_end; ++kb) {
+    int step0 = kb << 1;
+
+    do_k32(true, a_ldm0, std::true_type{});
+    do_k32(true, a_ldm0 ^ 32u, std::false_type{});
+
+    moe_cp_async_wait<0>();
+    __syncwarp();
+    if (kb + 1 < kb_end) {
+      issue_cp_async_A(0u, step0 + 2);
+      moe_cp_async_commit();
+    }
+
+    float sc0 = (ar0_row >= 0) ? __ldg(scale + static_cast<int64_t>(ar0_row) * num_kb + kb) : 0.0f;
+    float sc1 = (ar1_row >= 0) ? __ldg(scale + static_cast<int64_t>(ar1_row) * num_kb + kb) : 0.0f;
+
+    do_k32(true, a_ldm0 + kAStageBytes, std::false_type{});
+    do_k32(kb + 1 < kb_end, (a_ldm0 + kAStageBytes) ^ 32u, std::false_type{});
+
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      acc_f[ni][0] = fmaf(static_cast<float>(acc_i[ni][0]), sc0, acc_f[ni][0]);
+      acc_f[ni][1] = fmaf(static_cast<float>(acc_i[ni][1]), sc0, acc_f[ni][1]);
+      acc_f[ni][2] = fmaf(static_cast<float>(acc_i[ni][2]), sc1, acc_f[ni][2]);
+      acc_f[ni][3] = fmaf(static_cast<float>(acc_i[ni][3]), sc1, acc_f[ni][3]);
+    }
+
+    if (kb + 1 < kb_end) {
+      moe_cp_async_wait<0>();
+      __syncwarp();
+      issue_cp_async_A(kAStageBytes, step0 + 3);
+      moe_cp_async_commit();
+    }
+  }
+}
+
+__device__ __forceinline__ void mma16x32_split4_epilogue(
+    MoeMma16x32Split4Smem& smem,
+    const float acc_f[4][4],
+    const float* __restrict__ exp_srow,
+    const float* __restrict__ s_tok,
+    const float* __restrict__ topk_weights,
+    void* __restrict__ out_ptr,
+    int out_dtype_code,
+    int block_n,
+    int warp_id,
+    int lane,
+    int gid,
+    int tid4,
+    int ar0_row,
+    int ar1_row,
+    int N,
+    float unit,
+    float centre_eff) {
+  // u.red[warp_id] overlays ONLY u.pipe.A[warp_id] (already consumed by this warp).
+  __syncwarp();
+#pragma unroll
+  for (int ni = 0; ni < 4; ++ni) {
+    smem.u.red[warp_id][ni][0][lane] = acc_f[ni][0];
+    smem.u.red[warp_id][ni][1][lane] = acc_f[ni][1];
+    smem.u.red[warp_id][ni][2][lane] = acc_f[ni][2];
+    smem.u.red[warp_id][ni][3][lane] = acc_f[ni][3];
+  }
+  __syncthreads();
+
+  int ni = warp_id;
+  int gn0 = block_n + (ni << 3) + (tid4 << 1);
+  if (gn0 < N) {
+    float2 sr2 = *reinterpret_cast<const float2*>(exp_srow + gn0);
+    float rs0 = sr2.x * unit;
+    float rs1 = sr2.y * unit;
+
+    float sum0 = smem.u.red[0][ni][0][lane] + smem.u.red[1][ni][0][lane]
+               + smem.u.red[2][ni][0][lane] + smem.u.red[3][ni][0][lane];
+    float sum1 = smem.u.red[0][ni][1][lane] + smem.u.red[1][ni][1][lane]
+               + smem.u.red[2][ni][1][lane] + smem.u.red[3][ni][1][lane];
+    float sum2 = smem.u.red[0][ni][2][lane] + smem.u.red[1][ni][2][lane]
+               + smem.u.red[2][ni][2][lane] + smem.u.red[3][ni][2][lane];
+    float sum3 = smem.u.red[0][ni][3][lane] + smem.u.red[1][ni][3][lane]
+               + smem.u.red[2][ni][3][lane] + smem.u.red[3][ni][3][lane];
+
+    int slot0 = smem.s_slots[gid];
+    int slot1 = smem.s_slots[gid + 8];
+    if (slot0 >= 0) {
+      float st0 = s_tok[ar0_row];
+      float tw0 = (topk_weights != nullptr) ? topk_weights[slot0] : 1.0f;
+      float v0 = tw0 * rs0 * fmaf(-centre_eff, st0, sum0);
+      float v1 = tw0 * rs1 * fmaf(-centre_eff, st0, sum1);
+      store_moe_pair_dyn(out_ptr, out_dtype_code, static_cast<int64_t>(slot0) * N + gn0, v0, v1);
+    }
+    if (slot1 >= 0) {
+      float st1 = s_tok[ar1_row];
+      float tw1 = (topk_weights != nullptr) ? topk_weights[slot1] : 1.0f;
+      float v2 = tw1 * rs0 * fmaf(-centre_eff, st1, sum2);
+      float v3 = tw1 * rs1 * fmaf(-centre_eff, st1, sum3);
+      store_moe_pair_dyn(out_ptr, out_dtype_code, static_cast<int64_t>(slot1) * N + gn0, v2, v3);
+    }
+  }
+}
+
+template <int CodeId>
+__global__ __launch_bounds__(128, (CodeId == FQ5P5) ? 2 : 5)
+void moe_packed_gemm_mma16x32_split4_kernel(
+    const int8_t* __restrict__ a_i8,
+    const float* __restrict__ scale,
+    const float* __restrict__ s_tok,
+    const uint32_t* __restrict__ streams,
+    const int64_t* __restrict__ expert_stream_offsets,
+    const int32_t* __restrict__ expert_code_ids,
+    const float* __restrict__ s_row,
+    const int32_t* __restrict__ sorted_token_ids,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ num_tokens_post_padded,
+    const float* __restrict__ topk_weights,
+    void* __restrict__ out_ptr,
+    int out_dtype_code,
+    int E,
+    int N,
+    int K,
+    int num_kb,
+    int num_valid_slots,
+    int a_row_div,
+    int num_blocks_max,
+    float unit,
+    int min_valid_slots) {
+  using T = FitqCodeTraits<CodeId>;
+
+  int bid_n = static_cast<int>(blockIdx.x);
+  int bid_m = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
+  if (bid_m >= num_blocks_max) return;
+
+  if (bid_m * 16 >= num_tokens_post_padded[0]) return;
+  int expert_id = expert_ids[bid_m];
+  if (expert_id < 0 || expert_id >= E) return;
+  if (expert_code_ids != nullptr && expert_code_ids[expert_id] != CodeId) return;
+
+  __shared__ MoeMma16x32Split4Smem smem;
+  __shared__ int s_valid_cnt;
+
+  int tid = threadIdx.x;
+  int warp_id = tid >> 5;
+  int lane = tid & 31;
+  int gid = lane >> 2;
+  int tid4 = lane & 3;
+
+  if (tid < 16) {
+    int32_t slot = sorted_token_ids[bid_m * 16 + tid];
+    bool ok = (slot >= 0 && slot < num_valid_slots);
+    unsigned mask = __ballot_sync(0x0000FFFFu, ok);
+    if (tid == 0) s_valid_cnt = __popc(mask);
+    smem.s_slots[tid] = ok ? slot : -1;
+    smem.s_arows[tid] = ok ? ((a_row_div > 1) ? (slot / a_row_div) : slot) : -1;
+  }
+  __syncthreads();
+  if (s_valid_cnt < min_valid_slots) return;
+
+  int block_n = bid_n * 32;
+  int nt_base = bid_n << 1;
+  int num_nt = N >> 4;
+
+  int64_t num_kt = K >> 4;
+  int64_t kt_stride = static_cast<int64_t>(num_nt) * T::kW;
+  const uint32_t* exp_streams =
+      (expert_stream_offsets != nullptr)
+          ? (streams + expert_stream_offsets[expert_id])
+          : (streams + static_cast<int64_t>(expert_id) * num_kt * kt_stride);
+  const float* exp_srow = s_row + static_cast<int64_t>(expert_id) * N;
+
+  int ar0_row = smem.s_arows[gid];
+  int ar1_row = smem.s_arows[gid + 8];
+  uint32_t a_cp_smem0 = static_cast<uint32_t>(
+      __cvta_generic_to_shared(&smem.u.pipe.A[warp_id][0][gid][moe_swz16(gid, tid4)]));
+  const int8_t* a_cp_gmem0 =
+      (ar0_row >= 0) ? (a_i8 + static_cast<int64_t>(ar0_row) * K + (tid4 << 4)) : a_i8;
+  const int8_t* a_cp_gmem1 =
+      (ar1_row >= 0) ? (a_i8 + static_cast<int64_t>(ar1_row) * K + (tid4 << 4)) : a_i8;
+  int a_cp_bytes0 = (ar0_row >= 0) ? 16 : 0;
+  int a_cp_bytes1 = (ar1_row >= 0) ? 16 : 0;
+
+  int a_r = lane & 15;
+  int a_c0 = lane >> 4;
+  uint32_t a_ldm0 = static_cast<uint32_t>(
+      __cvta_generic_to_shared(&smem.u.pipe.A[warp_id][0][a_r][moe_swz16(a_r, a_c0)]));
+  uint32_t b_ldm[2];
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    int b_r = (p << 4) + ((lane >> 4) << 3) + (lane & 7);
+    int c_half = (lane >> 3) & 1;
+    b_ldm[p] = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&smem.u.pipe.B[warp_id][b_r][moe_swz2(b_r, c_half)]));
+  }
+
+  int half_id = lane >> 4;
+  int tile_r = lane & 15;
+  int b_swz = moe_swz2(tile_r, half_id);
+
+  float acc_f[4][4];
+#pragma unroll
+  for (int ni = 0; ni < 4; ++ni) {
+    acc_f[ni][0] = acc_f[ni][1] = acc_f[ni][2] = acc_f[ni][3] = 0.0f;
+  }
+
+  mma16x32_split4_kloop<CodeId>(
+      smem, a_i8, scale, exp_streams, acc_f,
+      a_cp_smem0, a_cp_gmem0, a_cp_gmem1, a_cp_bytes0, a_cp_bytes1, a_ldm0, b_ldm,
+      warp_id, half_id, tile_r, b_swz, nt_base, num_nt, num_kb, ar0_row, ar1_row);
+
+  mma16x32_split4_epilogue(
+      smem, acc_f, exp_srow, s_tok, topk_weights, out_ptr, out_dtype_code,
+      block_n, warp_id, lane, gid, tid4, ar0_row, ar1_row, N, unit, T::kCentreEff);
+}
+
+template <int BandId>
+__global__ __launch_bounds__(128, (BandId == BAND_MID2) ? 5 : 4)
+void moe_packed_gemm_mma16x32_split4_mixed_band_kernel(
+    const int8_t* __restrict__ a_i8,
+    const float* __restrict__ scale,
+    const float* __restrict__ s_tok,
+    const uint32_t* __restrict__ streams_flat,
+    const int64_t* __restrict__ expert_stream_offsets,
+    const int32_t* __restrict__ expert_code_ids,
+    const float* __restrict__ s_row,
+    const int32_t* __restrict__ sorted_token_ids,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ num_tokens_post_padded,
+    const float* __restrict__ topk_weights,
+    void* __restrict__ out_ptr,
+    int out_dtype_code,
+    int E,
+    int N,
+    int K,
+    int num_kb,
+    int num_valid_slots,
+    int a_row_div,
+    int num_blocks_max,
+    FitqCodeUnits units,
+    int min_valid_slots) {
+  int bid_n = static_cast<int>(blockIdx.x);
+  int bid_m = static_cast<int>(blockIdx.y) + static_cast<int>(blockIdx.z) * 65535;
+  if (bid_m >= num_blocks_max) return;
+
+  if (bid_m * 16 >= num_tokens_post_padded[0]) return;
+  int expert_id = expert_ids[bid_m];
+  if (expert_id < 0 || expert_id >= E) return;
+
+  int cid = expert_code_ids[expert_id];
+  if (cid < 0 || cid >= 15 || ((moe_band_mask<BandId>() & (1u << cid)) == 0u)) return;
+
+  __shared__ MoeMma16x32Split4Smem smem;
+  __shared__ int s_valid_cnt;
+
+  int tid = threadIdx.x;
+  int warp_id = tid >> 5;
+  int lane = tid & 31;
+  int gid = lane >> 2;
+  int tid4 = lane & 3;
+
+  if (tid < 16) {
+    int32_t slot = sorted_token_ids[bid_m * 16 + tid];
+    bool ok = (slot >= 0 && slot < num_valid_slots);
+    unsigned mask = __ballot_sync(0x0000FFFFu, ok);
+    if (tid == 0) s_valid_cnt = __popc(mask);
+    smem.s_slots[tid] = ok ? slot : -1;
+    smem.s_arows[tid] = ok ? ((a_row_div > 1) ? (slot / a_row_div) : slot) : -1;
+  }
+  __syncthreads();
+  if (s_valid_cnt < min_valid_slots) return;
+
+  int block_n = bid_n * 32;
+  int nt_base = bid_n << 1;
+  int num_nt = N >> 4;
+
+  const uint32_t* exp_streams = streams_flat + expert_stream_offsets[expert_id];
+  const float* exp_srow = s_row + static_cast<int64_t>(expert_id) * N;
+
+  int ar0_row = smem.s_arows[gid];
+  int ar1_row = smem.s_arows[gid + 8];
+  uint32_t a_cp_smem0 = static_cast<uint32_t>(
+      __cvta_generic_to_shared(&smem.u.pipe.A[warp_id][0][gid][moe_swz16(gid, tid4)]));
+  const int8_t* a_cp_gmem0 =
+      (ar0_row >= 0) ? (a_i8 + static_cast<int64_t>(ar0_row) * K + (tid4 << 4)) : a_i8;
+  const int8_t* a_cp_gmem1 =
+      (ar1_row >= 0) ? (a_i8 + static_cast<int64_t>(ar1_row) * K + (tid4 << 4)) : a_i8;
+  int a_cp_bytes0 = (ar0_row >= 0) ? 16 : 0;
+  int a_cp_bytes1 = (ar1_row >= 0) ? 16 : 0;
+
+  int a_r = lane & 15;
+  int a_c0 = lane >> 4;
+  uint32_t a_ldm0 = static_cast<uint32_t>(
+      __cvta_generic_to_shared(&smem.u.pipe.A[warp_id][0][a_r][moe_swz16(a_r, a_c0)]));
+  uint32_t b_ldm[2];
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    int b_r = (p << 4) + ((lane >> 4) << 3) + (lane & 7);
+    int c_half = (lane >> 3) & 1;
+    b_ldm[p] = static_cast<uint32_t>(
+        __cvta_generic_to_shared(&smem.u.pipe.B[warp_id][b_r][moe_swz2(b_r, c_half)]));
+  }
+
+  int half_id = lane >> 4;
+  int tile_r = lane & 15;
+  int b_swz = moe_swz2(tile_r, half_id);
+
+  float acc_f[4][4];
+#pragma unroll
+  for (int ni = 0; ni < 4; ++ni) {
+    acc_f[ni][0] = acc_f[ni][1] = acc_f[ni][2] = acc_f[ni][3] = 0.0f;
+  }
+
+  float centre_eff = 0.0f;
+  float code_unit = 0.0f;
+
+#define FITQ_MMA16S4_CASE(CODE_ID)                                                    \
+  case CODE_ID:                                                                       \
+    centre_eff = FitqCodeTraits<CODE_ID>::kCentreEff;                                 \
+    code_unit = units.u[CODE_ID];                                                     \
+    mma16x32_split4_kloop<CODE_ID>(                                                   \
+        smem, a_i8, scale, exp_streams, acc_f,                                        \
+        a_cp_smem0, a_cp_gmem0, a_cp_gmem1, a_cp_bytes0, a_cp_bytes1, a_ldm0, b_ldm,  \
+        warp_id, half_id, tile_r, b_swz, nt_base, num_nt, num_kb, ar0_row, ar1_row);  \
+    break
+
+  if constexpr (BandId == BAND_MID2) {
+    switch (cid) {
+      FITQ_MMA16S4_CASE(FQ2P5);
+      FITQ_MMA16S4_CASE(FQ3);
+      default: return;
+    }
+  } else if constexpr (BandId == BAND_MID3) {
+    switch (cid) {
+      FITQ_MMA16S4_CASE(FQ2P5);
+      FITQ_MMA16S4_CASE(FQ3);
+      FITQ_MMA16S4_CASE(FQ3P5);
+      default: return;
+    }
+  } else if constexpr (BandId == BAND_CORE4) {
+    switch (cid) {
+      FITQ_MMA16S4_CASE(FQ2);
+      FITQ_MMA16S4_CASE(FQ3);
+      FITQ_MMA16S4_CASE(FQ3P5);
+      FITQ_MMA16S4_CASE(FQ4);
+      default: return;
+    }
+  } else {  // BAND_HI3
+    switch (cid) {
+      FITQ_MMA16S4_CASE(FQ3P5);
+      FITQ_MMA16S4_CASE(FQ4);
+      FITQ_MMA16S4_CASE(FQ4P5);
+      default: return;
+    }
+  }
+
+#undef FITQ_MMA16S4_CASE
+
+  mma16x32_split4_epilogue(
+      smem, acc_f, exp_srow, s_tok, topk_weights, out_ptr, out_dtype_code,
+      block_n, warp_id, lane, gid, tid4, ar0_row, ar1_row, N, code_unit, centre_eff);
 }
 
 // ============================================================================
@@ -2747,19 +3631,85 @@ void launch_moe_packed_impl(
           num_kb, k64_per_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
           static_cast<int>(grid_blocks), unit_f);
     } else if (use_mma16) {
-      int num_n_ctas = static_cast<int>((N + 127) / 128);
-      dim3 grid = make_moe_grid3d(num_n_ctas, grid_blocks);
-      dim3 block(128);
       int k64_per_kb = static_cast<int>(eff_a8 / 64);
-      moe_packed_gemm_mma16x128_kernel<kCode><<<grid, block, 0, stream>>>(
-          a_c.data_ptr<int8_t>(), sc_c.data_ptr<float>(), st_c.data_ptr<float>(),
-          reinterpret_cast<const uint32_t*>(w_c.data_ptr()),
-          expert_offsets_ptr, expert_code_ids_ptr, sr_c.data_ptr<float>(),
-          sid_c.data_ptr<int32_t>(), eid_c.data_ptr<int32_t>(), ntp_c.data_ptr<int32_t>(),
-          tw_ptr, out.data_ptr(), out_dt,
-          static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
-          num_kb, k64_per_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
-          static_cast<int>(grid_blocks), unit_f);
+      int dev_idx = out.device().index();
+      int sm_count = get_cached_sm_count(dev_idx);
+      bool do_hybrid = use_moe_hybrid16(num_kb, k64_per_kb, grid_blocks, sm_count);
+      int min_valid = do_hybrid ? 3 : 1;
+
+      cudaStream_t mma_stream = stream;
+      MoeAuxStreamState* aux = nullptr;
+      if (do_hybrid) {
+        auto& st = get_moe_aux_stream(dev_idx, stream);
+        if (st.stream != nullptr) {
+          aux = &st;
+          mma_stream = st.stream;
+          TORCH_CHECK(cudaEventRecord(aux->ev_fork, stream) == cudaSuccess,
+                      "moe: cudaEventRecord(ev_fork) failed");
+          TORCH_CHECK(cudaStreamWaitEvent(mma_stream, aux->ev_fork, 0) == cudaSuccess,
+                      "moe: cudaStreamWaitEvent(ev_fork) failed");
+        }
+      }
+
+      // Launch dense MMA first on aux_stream (longest-job-first), then sparse16 on main stream
+      // so tiny sparse CTAs backfill any partial wave on the same SMs concurrently.
+      if (use_mma16x32_split4(K, num_kb, k64_per_kb, grid_blocks, sm_count)) {
+        int num_n_ctas = static_cast<int>((N + 31) / 32);
+        dim3 grid = make_moe_grid3d(num_n_ctas, grid_blocks);
+        moe_packed_gemm_mma16x32_split4_kernel<kCode><<<grid, dim3(128), 0, mma_stream>>>(
+            a_c.data_ptr<int8_t>(), sc_c.data_ptr<float>(), st_c.data_ptr<float>(),
+            reinterpret_cast<const uint32_t*>(w_c.data_ptr()),
+            expert_offsets_ptr, expert_code_ids_ptr, sr_c.data_ptr<float>(),
+            sid_c.data_ptr<int32_t>(), eid_c.data_ptr<int32_t>(), ntp_c.data_ptr<int32_t>(),
+            tw_ptr, out.data_ptr(), out_dt,
+            static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+            num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+            static_cast<int>(grid_blocks), unit_f, min_valid);
+      } else {
+        int num_n_ctas = static_cast<int>((N + 127) / 128);
+        dim3 grid = make_moe_grid3d(num_n_ctas, grid_blocks);
+        moe_packed_gemm_mma16x128_kernel<kCode><<<grid, dim3(128), 0, mma_stream>>>(
+            a_c.data_ptr<int8_t>(), sc_c.data_ptr<float>(), st_c.data_ptr<float>(),
+            reinterpret_cast<const uint32_t*>(w_c.data_ptr()),
+            expert_offsets_ptr, expert_code_ids_ptr, sr_c.data_ptr<float>(),
+            sid_c.data_ptr<int32_t>(), eid_c.data_ptr<int32_t>(), ntp_c.data_ptr<int32_t>(),
+            tw_ptr, out.data_ptr(), out_dt,
+            static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+            num_kb, k64_per_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+            static_cast<int>(grid_blocks), unit_f, min_valid);
+      }
+
+      if (do_hybrid) {
+        constexpr bool kSingleNt = (FitqCodeTraits<kCode>::kW >= 16);
+        int splits = choose_moe_gemv_splits(K, num_kb, num_nt, grid_blocks, kSingleNt, sm_count);
+        if (splits > 1 && num_kb < splits) splits = 1;
+        int groups = 4 / splits;
+        int nts_per_cta = kSingleNt ? groups : (groups * 2);
+        int num_n_sp = static_cast<int>((num_nt + nts_per_cta - 1) / nts_per_cta);
+        dim3 grid_sp = make_moe_grid3d(num_n_sp, grid_blocks);
+        auto launch_sp = [&](auto splits_tag) {
+          constexpr int kSp = decltype(splits_tag)::value;
+          moe_packed_gemv_sparse16_kernel<kCode, kSp><<<grid_sp, 128, 0, stream>>>(
+              a_c.data_ptr<int8_t>(), sc_c.data_ptr<float>(), st_c.data_ptr<float>(),
+              reinterpret_cast<const uint32_t*>(w_c.data_ptr()),
+              expert_offsets_ptr, expert_code_ids_ptr, sr_c.data_ptr<float>(),
+              sid_c.data_ptr<int32_t>(), eid_c.data_ptr<int32_t>(), ntp_c.data_ptr<int32_t>(),
+              tw_ptr, out.data_ptr(), out_dt,
+              static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+              num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+              static_cast<int>(grid_blocks), unit_f);
+        };
+        if (splits == 4) launch_sp(std::integral_constant<int, 4>{});
+        else if (splits == 2) launch_sp(std::integral_constant<int, 2>{});
+        else launch_sp(std::integral_constant<int, 1>{});
+
+        if (aux != nullptr) {
+          TORCH_CHECK(cudaEventRecord(aux->ev_join, mma_stream) == cudaSuccess,
+                      "moe: cudaEventRecord(ev_join) failed");
+          TORCH_CHECK(cudaStreamWaitEvent(stream, aux->ev_join, 0) == cudaSuccess,
+                      "moe: cudaStreamWaitEvent(ev_join) failed");
+        }
+      }
     } else {
       // Adaptive CTA Split-K in {1, 2, 4} + kSingleNt (T::kW >= 16) + kBlock4 specialization.
       constexpr bool kSingleNt = (FitqCodeTraits<kCode>::kW >= 16);
@@ -2770,7 +3720,7 @@ void launch_moe_packed_impl(
       int nts_per_cta = kSingleNt ? groups : (groups * 2);
       int num_n_ctas = static_cast<int>((num_nt + nts_per_cta - 1) / nts_per_cta);
       dim3 grid = make_moe_grid3d(num_n_ctas, grid_blocks);
-      bool block4 = (block_size <= 4);
+      bool block4 = (block_size <= 4) && (kt_per_kb == 8) && (splits == 1 || num_kb >= splits);
 
       auto launch_gemv = [&](auto splits_tag, auto b4_tag) {
         constexpr int kSp = decltype(splits_tag)::value;
@@ -2998,29 +3948,108 @@ void moe_packed_gemm_mixed_fused_into(
   }
 
   if (use_mma16) {
-    int num_n_ctas = static_cast<int>((N + 127) / 128);
-    dim3 grid = make_moe_grid3d(num_n_ctas, grid_blocks);
     int k64_per_kb = static_cast<int>(eff_a8 / 64);
+    int dev_idx = out.device().index();
+    int sm_count = get_cached_sm_count(dev_idx);
+    bool do_hybrid = use_moe_hybrid16(num_kb, k64_per_kb, grid_blocks, sm_count);
+    int min_valid = do_hybrid ? 3 : 1;
+    bool do_split4 = use_mma16x32_split4(K, num_kb, k64_per_kb, grid_blocks, sm_count);
+    int num_n_ctas = do_split4 ? static_cast<int>((N + 31) / 32) : static_cast<int>((N + 127) / 128);
+    dim3 grid = make_moe_grid3d(num_n_ctas, grid_blocks);
+
+    cudaStream_t mma_stream = stream;
+    MoeAuxStreamState* aux = nullptr;
+    if (do_hybrid) {
+      auto& st = get_moe_aux_stream(dev_idx, stream);
+      if (st.stream != nullptr) {
+        aux = &st;
+        mma_stream = st.stream;
+        TORCH_CHECK(cudaEventRecord(aux->ev_fork, stream) == cudaSuccess,
+                    "moe: cudaEventRecord(ev_fork) failed");
+        TORCH_CHECK(cudaStreamWaitEvent(mma_stream, aux->ev_fork, 0) == cudaSuccess,
+                    "moe: cudaStreamWaitEvent(ev_fork) failed");
+      }
+    }
 
     auto launch_mma16_single = [&](int cid) {
       FITQ_DISPATCH_CODE(cid, {
-        moe_packed_gemm_mma16x128_kernel<kCode><<<grid, dim3(128), 0, stream>>>(
-            a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
-            sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
-            static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
-            num_kb, k64_per_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
-            static_cast<int>(grid_blocks), units.u[cid]);
+        if (do_split4) {
+          moe_packed_gemm_mma16x32_split4_kernel<kCode><<<grid, dim3(128), 0, mma_stream>>>(
+              a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
+              sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
+              static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+              num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+              static_cast<int>(grid_blocks), units.u[cid], min_valid);
+        } else {
+          moe_packed_gemm_mma16x128_kernel<kCode><<<grid, dim3(128), 0, mma_stream>>>(
+              a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
+              sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
+              static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+              num_kb, k64_per_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+              static_cast<int>(grid_blocks), units.u[cid], min_valid);
+        }
+        if (do_hybrid) {
+          constexpr bool kSingleNt = (FitqCodeTraits<kCode>::kW >= 16);
+          int splits = choose_moe_gemv_splits(K, num_kb, num_nt, grid_blocks, kSingleNt, sm_count);
+          if (splits > 1 && num_kb < splits) splits = 1;
+          int groups = 4 / splits;
+          int nts_per_cta = kSingleNt ? groups : (groups * 2);
+          int num_n_sp = static_cast<int>((num_nt + nts_per_cta - 1) / nts_per_cta);
+          dim3 grid_sp = make_moe_grid3d(num_n_sp, grid_blocks);
+          auto launch_sp = [&](auto splits_tag) {
+            constexpr int kSp = decltype(splits_tag)::value;
+            moe_packed_gemv_sparse16_kernel<kCode, kSp><<<grid_sp, 128, 0, stream>>>(
+                a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
+                sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
+                static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+                num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+                static_cast<int>(grid_blocks), units.u[cid]);
+          };
+          if (splits == 4) launch_sp(std::integral_constant<int, 4>{});
+          else if (splits == 2) launch_sp(std::integral_constant<int, 2>{});
+          else launch_sp(std::integral_constant<int, 1>{});
+        }
       });
     };
 
     auto launch_mma16_band = [&](auto band_tag) {
       constexpr int kBand = decltype(band_tag)::value;
-      moe_packed_gemm_mma16x128_mixed_band_kernel<kBand><<<grid, dim3(128), 0, stream>>>(
-          a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
-          sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
-          static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
-          num_kb, k64_per_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
-          static_cast<int>(grid_blocks), units);
+      if (do_split4) {
+        moe_packed_gemm_mma16x32_split4_mixed_band_kernel<kBand><<<grid, dim3(128), 0, mma_stream>>>(
+            a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
+            sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
+            static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+            num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+            static_cast<int>(grid_blocks), units, min_valid);
+      } else {
+        moe_packed_gemm_mma16x128_mixed_band_kernel<kBand><<<grid, dim3(128), 0, mma_stream>>>(
+            a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
+            sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
+            static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+            num_kb, k64_per_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+            static_cast<int>(grid_blocks), units, min_valid);
+      }
+      if (do_hybrid) {
+        constexpr bool kSingleNt = moe_band_is_single_nt<kBand>();
+        int splits = choose_moe_gemv_splits(K, num_kb, num_nt, grid_blocks, kSingleNt, sm_count);
+        if (splits > 1 && num_kb < splits) splits = 1;
+        int groups = 4 / splits;
+        int nts_per_cta = kSingleNt ? groups : (groups * 2);
+        int num_n_sp = static_cast<int>((num_nt + nts_per_cta - 1) / nts_per_cta);
+        dim3 grid_sp = make_moe_grid3d(num_n_sp, grid_blocks);
+        auto launch_sp = [&](auto splits_tag) {
+          constexpr int kSp = decltype(splits_tag)::value;
+          moe_packed_gemv_sparse16_mixed_band_kernel<kBand, kSp><<<grid_sp, 128, 0, stream>>>(
+              a_ptr, sc_ptr, st_ptr, w_ptr, off_ptr, cid_ptr, sr_ptr,
+              sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
+              static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+              num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+              static_cast<int>(grid_blocks), units);
+        };
+        if (splits == 4) launch_sp(std::integral_constant<int, 4>{});
+        else if (splits == 2) launch_sp(std::integral_constant<int, 2>{});
+        else launch_sp(std::integral_constant<int, 1>{});
+      }
     };
 
     if ((mask & (mask - 1u)) == 0u) {
@@ -3038,17 +4067,25 @@ void moe_packed_gemm_mixed_fused_into(
         if (mask & (1u << cid)) launch_mma16_single(cid);
       }
     }
+
+    if (aux != nullptr) {
+      TORCH_CHECK(cudaEventRecord(aux->ev_join, mma_stream) == cudaSuccess,
+                  "moe: cudaEventRecord(ev_join) failed");
+      TORCH_CHECK(cudaStreamWaitEvent(stream, aux->ev_join, 0) == cudaSuccess,
+                  "moe: cudaStreamWaitEvent(ev_join) failed");
+    }
     return;
   }
 
   int kt_per_kb = static_cast<int>(eff_a8 / 16);
   int sm_count = get_cached_sm_count(out.device().index());
-  bool block4 = (block_size <= 4);
+  bool block4_base = (block_size <= 4) && (kt_per_kb == 8);
 
   auto launch_single = [&](int cid) {
     FITQ_DISPATCH_CODE(cid, {
       constexpr bool kSingleNt = (FitqCodeTraits<kCode>::kW >= 16);
       int splits = choose_moe_gemv_splits(K, num_kb, num_nt, grid_blocks, kSingleNt, sm_count);
+      bool block4 = block4_base && (splits == 1 || num_kb >= splits);
       int groups = 4 / splits;
       int nts_per_cta = kSingleNt ? groups : (groups * 2);
       int num_n_ctas = static_cast<int>((num_nt + nts_per_cta - 1) / nts_per_cta);
@@ -3078,6 +4115,7 @@ void moe_packed_gemm_mixed_fused_into(
     constexpr int kBand = decltype(band_tag)::value;
     constexpr bool kSingleNt = moe_band_is_single_nt<kBand>();
     int splits = choose_moe_gemv_splits(K, num_kb, num_nt, grid_blocks, kSingleNt, sm_count);
+    bool block4 = block4_base && (splits == 1 || num_kb >= splits);
     int groups = 4 / splits;
     int nts_per_cta = kSingleNt ? groups : (groups * 2);
     int num_n_ctas = static_cast<int>((num_nt + nts_per_cta - 1) / nts_per_cta);
