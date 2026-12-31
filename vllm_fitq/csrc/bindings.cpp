@@ -1,10 +1,76 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pybind11 bindings for vllm_fitq._C CUDA kernels.
+// Pybind11 bindings for vllm_fitq._C CUDA kernels and shared device SM tuning.
+#include "fitq2_device_tuning.cuh"
 #include "fitq2_ops.h"
 
+#include <cuda_runtime_api.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <torch/extension.h>
+#include <atomic>
+
+namespace vllm_fitq {
+namespace {
+
+std::atomic<int> g_hw_sm_cache[kFitqMaxDevices]{};
+std::atomic<int> g_sm_override[kFitqMaxDevices]{};
+
+int resolve_cuda_device(int dev) {
+  if (dev < 0) {
+    int cur = -1;
+    cudaError_t err = cudaGetDevice(&cur);
+    TORCH_CHECK(err == cudaSuccess && cur >= 0,
+                "fitq2_device_tuning: cudaGetDevice failed: ", cudaGetErrorString(err));
+    return cur;
+  }
+  return dev;
+}
+
+int query_hw_sm_count(int dev) {
+  if (dev >= 0 && dev < kFitqMaxDevices) {
+    int cached = g_hw_sm_cache[dev].load(std::memory_order_relaxed);
+    if (cached > 0) {
+      return cached;
+    }
+  }
+  int sm_count = 0;
+  cudaError_t err = cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev);
+  TORCH_CHECK(err == cudaSuccess && sm_count > 0,
+              "fitq2_get_effective_sm_count: cudaDeviceGetAttribute(cudaDevAttrMultiProcessorCount, dev=",
+              dev, ") failed: ", cudaGetErrorString(err));
+  if (dev >= 0 && dev < kFitqMaxDevices) {
+    g_hw_sm_cache[dev].store(sm_count, std::memory_order_relaxed);
+  }
+  return sm_count;
+}
+
+}  // namespace
+
+int fitq2_get_effective_sm_count(int dev) {
+  dev = resolve_cuda_device(dev);
+  if (dev >= 0 && dev < kFitqMaxDevices) {
+    int ov = g_sm_override[dev].load(std::memory_order_relaxed);
+    if (ov > 0) {
+      return ov;
+    }
+  }
+  return query_hw_sm_count(dev);
+}
+
+int fitq2_set_device_tuning(int dev, int sm_count_override) {
+  dev = resolve_cuda_device(dev);
+  TORCH_CHECK(dev >= 0 && dev < kFitqMaxDevices,
+              "fitq2_set_device_tuning: device index out of range: ", dev,
+              " (expected 0..", kFitqMaxDevices - 1, ")");
+  if (sm_count_override <= 0) {
+    g_sm_override[dev].store(0, std::memory_order_relaxed);
+    return query_hw_sm_count(dev);
+  }
+  g_sm_override[dev].store(sm_count_override, std::memory_order_relaxed);
+  return sm_count_override;
+}
+
+}  // namespace vllm_fitq
 
 namespace {
 
@@ -22,6 +88,15 @@ c10::ScalarType decode_dtype_code(int64_t code) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "Independent FITQ 2.0 sm_80+ CUDA kernels";
+
+  m.def("set_device_tuning", &vllm_fitq::fitq2_set_device_tuning,
+        pybind11::arg("device") = -1,
+        pybind11::arg("sm_count") = 0,
+        "Set (sm_count > 0) or reset (sm_count <= 0) effective SM count for a CUDA device");
+
+  m.def("get_device_sm_count", &vllm_fitq::fitq2_get_effective_sm_count,
+        pybind11::arg("device") = -1,
+        "Query effective SM count for a CUDA device (override if set, else hardware attribute)");
 
   m.def("rot_a8_quant", &vllm_fitq::rot_a8_quant,
         "Stage 1: sign_in + Sylvester FWHT + block-128 dynamic A8 + S_tok");
@@ -167,14 +242,31 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            const std::optional<torch::Tensor>& topk_weights,
            int64_t num_valid_tokens, int64_t top_k, int64_t a_row_div,
            int64_t block_size, int64_t code_id, double unit, int64_t a8_block_size,
-           int64_t out_dtype_code) {
+           int64_t out_dtype_code,
+           const std::optional<torch::Tensor>& sparse_bids,
+           const std::optional<torch::Tensor>& dense_bids,
+           const std::optional<torch::Tensor>& bucket_counts,
+           bool unique_experts_per_token) {
           return vllm_fitq::moe_packed_gemm(
               a_i8, scale, s_tok, streams, s_row,
               sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights,
               num_valid_tokens, top_k, a_row_div, block_size, code_id, unit, a8_block_size,
-              decode_dtype_code(out_dtype_code));
+              decode_dtype_code(out_dtype_code),
+              sparse_bids, dense_bids, bucket_counts, unique_experts_per_token);
         },
-        "Grouped MoE GEMV/MMA kernel (CUDA Graph safe)");
+        pybind11::arg("a_i8"), pybind11::arg("scale"), pybind11::arg("s_tok"),
+        pybind11::arg("streams"), pybind11::arg("s_row"),
+        pybind11::arg("sorted_token_ids"), pybind11::arg("expert_ids"),
+        pybind11::arg("num_tokens_post_padded"), pybind11::arg("topk_weights"),
+        pybind11::arg("num_valid_tokens"), pybind11::arg("top_k"),
+        pybind11::arg("a_row_div"), pybind11::arg("block_size"),
+        pybind11::arg("code_id"), pybind11::arg("unit"), pybind11::arg("a8_block_size"),
+        pybind11::arg("out_dtype_code"),
+        pybind11::arg("sparse_bids") = std::nullopt,
+        pybind11::arg("dense_bids") = std::nullopt,
+        pybind11::arg("bucket_counts") = std::nullopt,
+        pybind11::arg("unique_experts_per_token") = false,
+        "Grouped MoE GEMV/MMA kernel (CUDA Graph safe, optional Pigeonhole compaction)");
 
   m.def("moe_packed_gemm_mixed_into", &vllm_fitq::moe_packed_gemm_mixed_into,
         "Grouped MoE mixed-code GEMV/MMA writing in-place into out (CUDA Graph safe)");

@@ -10,6 +10,31 @@ from setuptools import find_packages, setup
 
 ROOT = Path(__file__).resolve().parent
 
+DEFAULT_CUDA_ARCHES: tuple[str, ...] = ("80", "86", "89", "90", "120")
+
+
+def _parse_cuda_arch_flags(arch_env: str) -> list[str]:
+    """Parse `VLLM_FITQ_CUDA_ARCH` into nvcc `-gencode` flags.
+
+    Defaults to portable multi-arch `80;86;89;90;120`. Set `VLLM_FITQ_CUDA_ARCH=80`
+    for fast single-architecture builds.
+    """
+    cleaned = arch_env.strip()
+    if cleaned:
+        arches = [a.strip() for a in cleaned.replace(",", ";").split(";") if a.strip()]
+    else:
+        arches = list(DEFAULT_CUDA_ARCHES)
+
+    gencode_flags: list[str] = []
+    for arch in arches:
+        num = arch.replace("sm_", "").replace("compute_", "").replace(".", "")
+        if num.endswith("+PTX"):
+            base = num[:-4]
+            gencode_flags.append(f"-gencode=arch=compute_{base},code=compute_{base}")
+        else:
+            gencode_flags.append(f"-gencode=arch=compute_{num},code=sm_{num}")
+    return gencode_flags
+
 
 def _resolve_cuda_home() -> str | None:
     env_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
@@ -47,21 +72,7 @@ def _get_extensions():
     import torch
     from torch.utils.cpp_extension import CUDAExtension
 
-    arch_env = os.environ.get("VLLM_FITQ_CUDA_ARCH", "").strip()
-    if arch_env:
-        arches = [a.strip() for a in arch_env.replace(",", ";").split(";") if a.strip()]
-    else:
-        # Fast Phase 1 default: sm_80 (Ampere A100 / CMP 170HX). Set VLLM_FITQ_CUDA_ARCH for multi-arch.
-        arches = ["80"]
-
-    gencode_flags: list[str] = []
-    for arch in arches:
-        num = arch.replace("sm_", "").replace("compute_", "").replace(".", "")
-        if num.endswith("+PTX"):
-            base = num[:-4]
-            gencode_flags.append(f"-gencode=arch=compute_{base},code=compute_{base}")
-        else:
-            gencode_flags.append(f"-gencode=arch=compute_{num},code=sm_{num}")
+    gencode_flags = _parse_cuda_arch_flags(os.environ.get("VLLM_FITQ_CUDA_ARCH", ""))
 
     nvcc_flags = [
         "-O3",
@@ -124,8 +135,10 @@ class _FitqBuildExt:
         return {"build_ext": BuildExtension.with_options(use_ninja=True)}
 
 
-setup(
-    packages=find_packages(include=["vllm_fitq*"]),
-    ext_modules=_get_extensions(),
-    cmdclass=_FitqBuildExt.get_cmdclass(),
-)
+if __name__ == "__main__":
+    setup(
+        packages=find_packages(include=["vllm_fitq*"]),
+        package_data={"vllm_fitq": ["csrc/*.cuh", "csrc/*.h"]},
+        ext_modules=_get_extensions(),
+        cmdclass=_FitqBuildExt.get_cmdclass(),
+    )

@@ -9,7 +9,9 @@
 // - Multi-warp CTAs for large-M throughput on Stage 1 and Stage 4.
 // - Zero FP64 `double` in hot paths: exact FMA TwoProd + Neumaier compensated FP32 S_tok
 //   (portable across sm_80/86/89/90/120 with no 1:64 FP64 cliff).
+#include "fitq2_device_tuning.cuh"
 #include "fitq2_ops.h"
+#include "fitq2_rot_epilogue.cuh"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -21,18 +23,6 @@
 
 namespace vllm_fitq {
 namespace {
-
-int get_cached_sm_count(int device_idx) {
-  static int cache[64] = {0};
-  if (device_idx >= 0 && device_idx < 64 && cache[device_idx] > 0) {
-    return cache[device_idx];
-  }
-  int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-  if (device_idx >= 0 && device_idx < 64) {
-    cache[device_idx] = sm_count;
-  }
-  return sm_count;
-}
 
 __device__ __forceinline__ float load_as_fp32(const float* p, int64_t idx) {
   return p[idx];
@@ -190,88 +180,6 @@ __device__ __forceinline__ bool is_vec4_aligned(const T* ptr) {
   return (reinterpret_cast<uintptr_t>(ptr) & kMask) == 0u;
 }
 
-__device__ __forceinline__ float apply_sign_bit(float v, const uint32_t* signs, int idx) {
-  uint32_t bit = (signs[idx >> 5] >> (idx & 31)) & 1u;
-  return bit ? -v : v;
-}
-
-__device__ __forceinline__ void apply_sign4_block128(
-    const uint32_t* __restrict__ row_signs, int b, int lane,
-    float& v0, float& v1, float& v2, float& v3) {
-  uint32_t sw = row_signs[(b << 2) + (lane >> 3)];
-  uint32_t s4 = sw >> ((lane & 7) << 2);
-  v0 = (s4 & 1u) ? -v0 : v0;
-  v1 = (s4 & 2u) ? -v1 : v1;
-  v2 = (s4 & 4u) ? -v2 : v2;
-  v3 = (s4 & 8u) ? -v3 : v3;
-}
-
-// Bit-exact contiguous 4-elem/lane Kronecker Sylvester FWHT-128 (H_128 = H_32 x H_4).
-// Stage-interleaved across v0..v3 with 0-ULP IEEE-754 XOR-sign butterfly (halves FADD 40->20,
-// offloads sign-flip to SM80 ALU pipe, hides ~22-cycle SHFL latency at low occupancy).
-__device__ __forceinline__ void fwht128_contig4_warp(
-    float& v0, float& v1, float& v2, float& v3, int lane, float inv_sqrt_128) {
-  float a0 = v0 + v1;
-  float a1 = v0 - v1;
-  float a2 = v2 + v3;
-  float a3 = v2 - v3;
-  v0 = a0 + a2;
-  v1 = a1 + a3;
-  v2 = a0 - a2;
-  v3 = a1 - a3;
-
-#pragma unroll
-  for (int h = 1; h < 32; h <<= 1) {
-    uint32_t sm = (lane & h) ? 0x80000000u : 0u;
-    float o0 = __shfl_xor_sync(0xFFFFFFFFu, v0, h);
-    float o1 = __shfl_xor_sync(0xFFFFFFFFu, v1, h);
-    float o2 = __shfl_xor_sync(0xFFFFFFFFu, v2, h);
-    float o3 = __shfl_xor_sync(0xFFFFFFFFu, v3, h);
-    v0 = __fadd_rn(o0, __uint_as_float(__float_as_uint(v0) ^ sm));
-    v1 = __fadd_rn(o1, __uint_as_float(__float_as_uint(v1) ^ sm));
-    v2 = __fadd_rn(o2, __uint_as_float(__float_as_uint(v2) ^ sm));
-    v3 = __fadd_rn(o3, __uint_as_float(__float_as_uint(v3) ^ sm));
-  }
-
-  v0 *= inv_sqrt_128;
-  v1 *= inv_sqrt_128;
-  v2 *= inv_sqrt_128;
-  v3 *= inv_sqrt_128;
-}
-
-// Zero-FP64 Neumaier compensated FP32 summation with exact FMA TwoProd for sc * int32_t(bsum).
-struct NeumaierSum {
-  float sum = 0.0f;
-  float comp = 0.0f;
-
-  __device__ __forceinline__ void add(float x) {
-    float t = __fadd_rn(sum, x);
-    if (fabsf(sum) >= fabsf(x)) {
-      comp = __fadd_rn(comp, __fadd_rn(__fsub_rn(sum, t), x));
-    } else {
-      comp = __fadd_rn(comp, __fadd_rn(__fsub_rn(x, t), sum));
-    }
-    sum = t;
-  }
-
-  __device__ __forceinline__ void add_exact_prod(float sc, int32_t bsum) {
-    float bf = static_cast<float>(bsum);
-    float hi = __fmul_rn(sc, bf);
-    float lo = __fmaf_rn(sc, bf, -hi);
-    add(hi);
-    comp = __fadd_rn(comp, lo);
-  }
-
-  __device__ __forceinline__ void merge(float other_sum, float other_comp) {
-    add(other_sum);
-    comp = __fadd_rn(comp, other_comp);
-  }
-
-  __device__ __forceinline__ float value() const {
-    return __fadd_rn(sum, comp);
-  }
-};
-
 // Shared block-128 rotate + quantize body for one 128-element block `b` by one warp.
 // Returns (sc, bsum) valid on lane 0.
 template <typename InT>
@@ -291,55 +199,9 @@ __device__ __forceinline__ void rot128_a8_block_warp(
   float v0, v1, v2, v3;
   load4_as_fp32(x_row + k_base + (lane << 2), v0, v1, v2, v3, x_aligned);
 
-  if (row_signs != nullptr) {
-    apply_sign4_block128(row_signs, b, lane, v0, v1, v2, v3);
-  }
-
-  fwht128_contig4_warp(v0, v1, v2, v3, lane, inv_sqrt_128);
-
-  float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, offset));
-  }
-  amax = fmaxf(amax, 1e-8f);
-
-  float s_inv = __fdiv_rn(127.0f, amax);
-
-  auto quant_one = [s_inv](float v) -> int {
-    int q = __float2int_rn(v * s_inv);
-    if (q < -127) q = -127;
-    if (q > 127) q = 127;
-    return q;
-  };
-
-  int q0 = quant_one(v0);
-  int q1 = quant_one(v1);
-  int q2 = quant_one(v2);
-  int q3 = quant_one(v3);
-
-  uint32_t packed =
-      (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))) |
-      (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) << 8) |
-      (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
-      (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
-  reinterpret_cast<uint32_t*>(a_row + k_base)[lane] = packed;
-
-  int bsum = q0 + q1 + q2 + q3;
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, offset);
-  }
-
-  if (lane == 0) {
-    float sc = __fdiv_rn(amax, 127.0f);
-    scale_row[b] = sc;
-    if (bsum_row != nullptr) {
-      bsum_row[b] = bsum;
-    }
-    out_sc = sc;
-    out_bsum = bsum;
-  }
+  rot128_a8_epilogue_warp(
+      v0, v1, v2, v3, row_signs, b, a_row, scale_row, bsum_row,
+      lane, inv_sqrt_128, out_sc, out_bsum);
 }
 
 // General Sylvester FWHT pass (arbitrary power-of-2 rot_block >= 16, up to 4096) in FP32.
@@ -866,7 +728,7 @@ rot_a8_quant_impl(
 
   c10::cuda::CUDAGuard device_guard(x_contig.device());
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  int sm_count = get_cached_sm_count(x_contig.device().index());
+  int sm_count = fitq2_get_effective_sm_count(x_contig.device().index());
 
   bool s_tok_done = false;
   if (rot_in == 128 && eff_a8 == 128) {
@@ -1366,54 +1228,16 @@ __global__ void moe_inv_rot128_silu_rot128_a8_kernel(
     float v2 = act_one(g2, u2);
     float v3 = act_one(g3, u3);
 
-    apply_sign4_block128(w2_signs, b, lane, v0, v1, v2, v3);
-    fwht128_contig4_warp(v0, v1, v2, v3, lane, inv_sqrt_128);
-
-    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-    }
-    amax = fmaxf(amax, 1e-8f);
-    float s_inv = __fdiv_rn(127.0f, amax);
-
-    auto quant_one = [s_inv](float v) -> int {
-      int q = __float2int_rn(v * s_inv);
-      if (q < -127) q = -127;
-      if (q > 127) q = 127;
-      return q;
-    };
-    int q0 = quant_one(v0);
-    int q1 = quant_one(v1);
-    int q2 = quant_one(v2);
-    int q3 = quant_one(v3);
-
-    uint32_t packed =
-        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) << 8) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
-    reinterpret_cast<uint32_t*>(a_row + k_base)[lane] = packed;
-
-    int bsum = q0 + q1 + q2 + q3;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, off);
-    }
-    if (lane == 0) {
-      float sc = __fdiv_rn(amax, 127.0f);
-      sc_row[b] = sc;
-      if (bs_row != nullptr) bs_row[b] = bsum;
-      out_sc = sc;
-      out_bsum = bsum;
-    }
+    rot128_a8_epilogue_warp(
+        v0, v1, v2, v3, w2_signs, b, a_row, sc_row, bs_row,
+        lane, inv_sqrt_128, out_sc, out_bsum);
   };
 
   __shared__ float smem_s[32];
   __shared__ float smem_c[32];
 
   if (num_blocks == num_warps && num_warps <= 16) {
-    // 1-block/warp fast path (DeepSeek I_loc=1152 -> num_blocks=num_warps=9):
+    // 1-block/warp fast path (e.g. I_loc=1152 -> num_blocks=num_warps=9):
     // direct exact TwoProd (hi, lo) into smem + skip dead off=16 shuffle.
     float sc = 0.0f;
     int32_t bsum = 0;

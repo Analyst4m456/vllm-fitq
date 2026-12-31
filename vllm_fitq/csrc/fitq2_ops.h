@@ -223,7 +223,11 @@ torch::Tensor moe_packed_gemm(
     int64_t code_id,
     double unit,
     int64_t a8_block_size,
-    c10::ScalarType out_dtype);
+    c10::ScalarType out_dtype,
+    const std::optional<torch::Tensor>& sparse_bids = std::nullopt,
+    const std::optional<torch::Tensor>& dense_bids = std::nullopt,
+    const std::optional<torch::Tensor>& bucket_counts = std::nullopt,
+    bool unique_experts_per_token = false);
 
 // Grouped MoE mixed-code GEMV/MMA writing in-place into `out` [num_valid_slots, N].
 // Processes only blocks whose expert_code_ids[expert_id] == target_code_id.

@@ -8,7 +8,24 @@ from __future__ import annotations
 
 import torch
 
-from vllm_fitq import _C
+try:
+    from vllm_fitq import _C
+except ImportError as _exc:
+    _C = None  # type: ignore[assignment]
+    _C_IMPORT_ERROR: ImportError | None = _exc
+else:
+    _C_IMPORT_ERROR = None
+
+
+def _require_c_ext():
+    if _C is None:
+        raise RuntimeError(
+            "vllm_fitq._C CUDA extension is not built or unavailable in this environment"
+        ) from _C_IMPORT_ERROR
+    return _C
+
+
+_CPU_DEVICE_SM_OVERRIDES: dict[int, int] = {}
 
 _DTYPE_TO_CODE: dict[torch.dtype, int] = {
     torch.float32: 0,
@@ -35,7 +52,7 @@ def _op_rot_a8_quant(
     rot_in: int,
     a8_block_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _C.rot_a8_quant(x, sign_in, rot_in, a8_block_size)
+    return _require_c_ext().rot_a8_quant(x, sign_in, rot_in, a8_block_size)
 
 
 @_op_rot_a8_quant.register_fake
@@ -64,7 +81,7 @@ def _op_moe_rot_a8_quant(
     rot_in: int,
     a8_block_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _C.moe_rot_a8_quant(x, sign_in, expert_per_row, rot_in, a8_block_size)
+    return _require_c_ext().moe_rot_a8_quant(x, sign_in, expert_per_row, rot_in, a8_block_size)
 
 
 @_op_moe_rot_a8_quant.register_fake
@@ -93,7 +110,7 @@ def _op_inv_rot_out(
     rot_out: int,
     out_dtype_code: int,
 ) -> torch.Tensor:
-    return _C.inv_rot_out(y_rot, out_signs, rot_out, out_dtype_code)
+    return _require_c_ext().inv_rot_out(y_rot, out_signs, rot_out, out_dtype_code)
 
 
 @_op_inv_rot_out.register_fake
@@ -116,7 +133,7 @@ def _op_moe_inv_rot_out(
     rot_out: int,
     out_dtype_code: int,
 ) -> torch.Tensor:
-    return _C.moe_inv_rot_out(y_rot, out_signs, expert_per_row, rot_out, out_dtype_code)
+    return _require_c_ext().moe_inv_rot_out(y_rot, out_signs, expert_per_row, rot_out, out_dtype_code)
 
 
 @_op_moe_inv_rot_out.register_fake
@@ -144,7 +161,7 @@ def _op_moe_inv_rot_out_combine(
     out_dtype_code: int,
     expert_id_offset: int = 0,
 ) -> torch.Tensor:
-    return _C.moe_inv_rot_out_combine(
+    return _require_c_ext().moe_inv_rot_out_combine(
         y_rot,
         out_signs,
         expert_per_row,
@@ -190,7 +207,7 @@ def _op_moe_inv_rot_silu_rot_a8(
     expert_id_offset: int = 0,
     return_block_sum: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _C.moe_inv_rot_silu_rot_a8(
+    return _require_c_ext().moe_inv_rot_silu_rot_a8(
         w13_rot,
         w13_out_signs,
         w2_sign_in,
@@ -254,7 +271,7 @@ def _op_moe_prep_rot_align_16(
     torch.Tensor,
     torch.Tensor,
 ]:
-    return _C.moe_prep_rot_align_16(
+    return _require_c_ext().moe_prep_rot_align_16(
         x, sign_in, topk_ids, expert_map, global_num_experts, num_local_experts
     )
 
@@ -310,12 +327,13 @@ def _op_packed_matmul(
     out_dtype_code: int,
     regime: int,  # 0=auto, 1=gemv, 2=mma
 ) -> torch.Tensor:
+    c_ext = _require_c_ext()
     use_mma = (regime == 2) or (regime == 0 and a_i8.shape[0] > DEFAULT_MMA_THRESHOLD)
     if use_mma:
-        return _C.packed_gemm_mma(
+        return c_ext.packed_gemm_mma(
             a_i8, scale, s_tok, streams, s_row, code_id, unit, a8_block_size, out_dtype_code
         )
-    return _C.packed_gemv(
+    return c_ext.packed_gemv(
         a_i8, scale, s_tok, streams, s_row, code_id, unit, a8_block_size, out_dtype_code
     )
 
@@ -347,7 +365,7 @@ def _op_packed_a16_matmul(
     unit: float,
     out_dtype_code: int,
 ) -> torch.Tensor:
-    return _C.packed_a16_matmul(x, streams, s_row, code_id, unit, out_dtype_code)
+    return _require_c_ext().packed_a16_matmul(x, streams, s_row, code_id, unit, out_dtype_code)
 
 
 @_op_packed_a16_matmul.register_fake
@@ -373,7 +391,7 @@ def _op_plain8_a8_matmul(
     a8_block_size: int,
     out_dtype_code: int,
 ) -> torch.Tensor:
-    return _C.plain8_a8_matmul(a_i8, scale, q_u8, s_row, a8_block_size, out_dtype_code)
+    return _require_c_ext().plain8_a8_matmul(a_i8, scale, q_u8, s_row, a8_block_size, out_dtype_code)
 
 
 @_op_plain8_a8_matmul.register_fake
@@ -399,7 +417,7 @@ def _op_plain8_a16_matmul(
     s_row: torch.Tensor,
     out_dtype_code: int,
 ) -> torch.Tensor:
-    return _C.plain8_a16_matmul(x, q_u8, s_row, out_dtype_code)
+    return _require_c_ext().plain8_a16_matmul(x, q_u8, s_row, out_dtype_code)
 
 
 @_op_plain8_a16_matmul.register_fake
@@ -423,7 +441,7 @@ def _op_embedding_int8row(
     scales: torch.Tensor,
     out_dtype_code: int,
 ) -> torch.Tensor:
-    return _C.embedding_int8row(indices, q_u8, scales, out_dtype_code)
+    return _require_c_ext().embedding_int8row(indices, q_u8, scales, out_dtype_code)
 
 
 @_op_embedding_int8row.register_fake
@@ -450,7 +468,7 @@ def _op_embedding_packedrow(
     unit: float,
     out_dtype_code: int,
 ) -> torch.Tensor:
-    return _C.embedding_packedrow(indices, streams, scales, d, code_id, unit, out_dtype_code)
+    return _require_c_ext().embedding_packedrow(indices, streams, scales, d, code_id, unit, out_dtype_code)
 
 
 @_op_embedding_packedrow.register_fake
@@ -479,7 +497,7 @@ def _op_dequant_packedrow(
     unit: float,
     out_dtype_code: int,
 ) -> torch.Tensor:
-    return _C.dequant_packedrow(streams, scales, d, code_id, unit, out_dtype_code)
+    return _require_c_ext().dequant_packedrow(streams, scales, d, code_id, unit, out_dtype_code)
 
 
 @_op_dequant_packedrow.register_fake
@@ -505,7 +523,7 @@ def _op_int8row_matmul(
     scales: torch.Tensor,
     out_dtype_code: int,
 ) -> torch.Tensor:
-    return _C.int8row_matmul(x, q_u8, scales, out_dtype_code)
+    return _require_c_ext().int8row_matmul(x, q_u8, scales, out_dtype_code)
 
 
 @_op_int8row_matmul.register_fake
@@ -532,7 +550,7 @@ def _op_packedrow_matmul(
     unit: float,
     out_dtype_code: int,
 ) -> torch.Tensor:
-    return _C.packedrow_matmul(x, streams, scales, d, code_id, unit, out_dtype_code)
+    return _require_c_ext().packedrow_matmul(x, streams, scales, d, code_id, unit, out_dtype_code)
 
 
 @_op_packedrow_matmul.register_fake
@@ -571,8 +589,12 @@ def _op_moe_packed_gemm(
     unit: float,
     a8_block_size: int,
     out_dtype_code: int,
+    sparse_bids: torch.Tensor | None = None,
+    dense_bids: torch.Tensor | None = None,
+    bucket_counts: torch.Tensor | None = None,
+    unique_experts_per_token: bool = False,
 ) -> torch.Tensor:
-    return _C.moe_packed_gemm(
+    return _require_c_ext().moe_packed_gemm(
         a_i8,
         scale,
         s_tok,
@@ -590,6 +612,10 @@ def _op_moe_packed_gemm(
         unit,
         a8_block_size,
         out_dtype_code,
+        sparse_bids,
+        dense_bids,
+        bucket_counts,
+        unique_experts_per_token,
     )
 
 
@@ -612,6 +638,10 @@ def _fake_moe_packed_gemm(
     unit: float,
     a8_block_size: int,
     out_dtype_code: int,
+    sparse_bids: torch.Tensor | None = None,
+    dense_bids: torch.Tensor | None = None,
+    bucket_counts: torch.Tensor | None = None,
+    unique_experts_per_token: bool = False,
 ) -> torch.Tensor:
     N = streams.shape[2] * 16
     return torch.empty(
@@ -643,7 +673,7 @@ def _op_moe_packed_gemm_mixed_into(
     unit: float,
     a8_block_size: int,
 ) -> None:
-    _C.moe_packed_gemm_mixed_into(
+    _require_c_ext().moe_packed_gemm_mixed_into(
         out,
         a_i8,
         scale,
@@ -717,7 +747,7 @@ def _op_moe_packed_gemm_mixed_fused_into(
     bucket_counts: torch.Tensor | None = None,
     unique_experts_per_token: bool = False,
 ) -> None:
-    _C.moe_packed_gemm_mixed_fused_into(
+    _require_c_ext().moe_packed_gemm_mixed_fused_into(
         out,
         a_i8,
         scale,
@@ -792,7 +822,7 @@ def _op_moe_packed_a16_gemm_into(
     target_code_id: int,
     unit: float,
 ) -> None:
-    _C.moe_packed_a16_gemm_into(
+    _require_c_ext().moe_packed_a16_gemm_into(
         out,
         x,
         streams,
@@ -853,7 +883,7 @@ def _op_moe_plain8_gemm_into(
     block_size: int,
     a8_block_size: int,
 ) -> None:
-    _C.moe_plain8_gemm_into(
+    _require_c_ext().moe_plain8_gemm_into(
         out,
         a_or_x,
         scale,
@@ -896,6 +926,73 @@ def _fake_moe_plain8_gemm_into(
 
 
 # ---- Clean Python facade ----
+
+def _normalize_device_index(device: int | None) -> int | None:
+    if device is None:
+        return None
+    if isinstance(device, torch.device):
+        return device.index
+    return int(device)
+
+
+def _has_cuda_tuning_ext() -> bool:
+    return (
+        _C is not None
+        and hasattr(_C, "set_device_tuning")
+        and hasattr(_C, "get_device_sm_count")
+        and torch.cuda.is_available()
+    )
+
+
+def set_device_tuning(
+    device: int | None = None,
+    sm_count: int | None = None,
+) -> int:
+    """Configure per-device effective SM count for FITQ kernel launch heuristics.
+
+    Call **before** CUDA Graph capture so every FITQ kernel launch (Stage 1
+    FWHT/A8, Regime A GEMV, Regime B MMA, and MoE dispatch) observes a
+    consistent SM budget (e.g., matching the minimum SM count across
+    heterogeneous-SM ranks or applying a custom tuning override).
+
+    Args:
+        device: CUDA device index, or ``None`` for the current device.
+        sm_count: Positive SM-count override, or ``None`` / ``<= 0`` to reset
+            to the hardware ``cudaDevAttrMultiProcessorCount`` attribute.
+
+    Returns:
+        The resulting effective SM count (or ``0`` on CPU-only hosts without
+        CUDA/``_C`` after reset).
+    """
+    dev = _normalize_device_index(device)
+    sm_val = 0 if sm_count is None else int(sm_count)
+    if _has_cuda_tuning_ext():
+        dev_arg = -1 if dev is None else dev
+        return int(_C.set_device_tuning(dev_arg, sm_val))
+    dev_key = 0 if (dev is None or dev < 0) else dev
+    if sm_val <= 0:
+        _CPU_DEVICE_SM_OVERRIDES.pop(dev_key, None)
+        return 0
+    _CPU_DEVICE_SM_OVERRIDES[dev_key] = sm_val
+    return sm_val
+
+
+def get_device_sm_count(device: int | None = None) -> int:
+    """Return the effective SM count used by FITQ launch heuristics.
+
+    Returns the active override set via :func:`set_device_tuning`, or the
+    cached hardware ``cudaDevAttrMultiProcessorCount`` when no override is
+    active. On CPU-only hosts without CUDA/``_C``, returns the CPU-side
+    override (or ``0`` if unset). Safe to call before or during CUDA Graph
+    capture.
+    """
+    dev = _normalize_device_index(device)
+    if _has_cuda_tuning_ext():
+        dev_arg = -1 if dev is None else dev
+        return int(_C.get_device_sm_count(dev_arg))
+    dev_key = 0 if (dev is None or dev < 0) else dev
+    return int(_CPU_DEVICE_SM_OVERRIDES.get(dev_key, 0))
+
 
 def rot_a8_quant(
     x: torch.Tensor,
@@ -1137,7 +1234,7 @@ def dequant_packed_weight(
     code_id: int,
     unit: float,
 ) -> torch.Tensor:
-    return _C.dequant_packed_weight(streams, s_row, code_id, unit)
+    return _require_c_ext().dequant_packed_weight(streams, s_row, code_id, unit)
 
 
 def packed_block_dots(
@@ -1146,7 +1243,7 @@ def packed_block_dots(
     code_id: int,
     a8_block_size: int = 128,
 ) -> torch.Tensor:
-    return _C.packed_block_dots(a_i8, streams, code_id, a8_block_size)
+    return _require_c_ext().packed_block_dots(a_i8, streams, code_id, a8_block_size)
 
 
 def moe_packed_gemm(
@@ -1167,6 +1264,10 @@ def moe_packed_gemm(
     unit: float,
     a8_block_size: int = 128,
     out_dtype: torch.dtype = torch.float32,
+    sparse_bids: torch.Tensor | None = None,
+    dense_bids: torch.Tensor | None = None,
+    bucket_counts: torch.Tensor | None = None,
+    unique_experts_per_token: bool = False,
 ) -> torch.Tensor:
     return _op_moe_packed_gemm(
         a_i8,
@@ -1186,6 +1287,10 @@ def moe_packed_gemm(
         unit,
         a8_block_size,
         dtype_to_code(out_dtype),
+        sparse_bids,
+        dense_bids,
+        bucket_counts,
+        unique_experts_per_token,
     )
 
 

@@ -11,6 +11,7 @@
 // - Upgraded MoE Prefill MMA: BM=64, BN=128, BK=64, 8 warps, 2-stage cp.async, conflict-free
 //   16B XOR swizzle (`c ^ ((r >> 1) & 3)`), ldmatrix.x4, and vectorized 2-elem epilogue stores.
 #include "fitq2_decode.cuh"
+#include "fitq2_device_tuning.cuh"
 #include "fitq2_ops.h"
 
 #include <ATen/cuda/CUDAContext.h>
@@ -109,18 +110,6 @@ int moe_dtype_to_code(c10::ScalarType dt) {
   if (dt == torch::kBFloat16) return 1;
   if (dt == torch::kFloat16) return 2;
   TORCH_CHECK(false, "Unsupported MoE float dtype: ", dt);
-}
-
-int get_cached_sm_count(int device_idx) {
-  static int cache[64] = {0};
-  if (device_idx >= 0 && device_idx < 64 && cache[device_idx] > 0) {
-    return cache[device_idx];
-  }
-  int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-  if (device_idx >= 0 && device_idx < 64) {
-    cache[device_idx] = sm_count;
-  }
-  return sm_count;
 }
 
 struct MoeAuxStreamState {
@@ -1176,19 +1165,70 @@ void moe_packed_gemv_sparse16_mixed_band_kernel(
 #undef FITQ_SPARSE_CASE
 }
 
+// Portable host-metadata-only CTA-internal Split-K selector for MoE decode GEMV.
+// Scores splits in {1, 2, 4} by resident wave efficiency, SM occupancy saturation,
+// num_kb divisibility, and CTA-internal barrier/prologue overhead without reading GPU
+// memory (100% CUDA Graph capture safe).
 int choose_moe_gemv_splits(
     int64_t K, int num_kb, int64_t num_nt, int64_t grid_blocks, bool single_nt, int sm_count) {
+  if (num_kb < 2 || K < 512 || sm_count <= 0 || grid_blocks <= 0 || num_nt <= 0) {
+    return 1;
+  }
+  constexpr int kCtasPerSm = 6;
+  int64_t wave_cap = std::max<int64_t>(1, static_cast<int64_t>(sm_count) * kCtasPerSm);
   int64_t n_ctas_k1 = single_nt ? ((num_nt + 3) / 4) : ((num_nt + 7) / 8);
   int64_t total_ctas_k1 = grid_blocks * n_ctas_k1;
-  if (K >= 2048 && (total_ctas_k1 < static_cast<int64_t>(sm_count) * 4)) {
-    return 4;
+  if (total_ctas_k1 >= wave_cap * 2) {
+    return 1;
   }
-  if (K >= 2048 && ((num_kb & 1) == 0) && (num_kb >= 8) &&
-      (total_ctas_k1 < static_cast<int64_t>(sm_count) * 10) &&
-      (n_ctas_k1 * 2 < static_cast<int64_t>(sm_count))) {
-    return 2;
+
+  int best_s = 1;
+  double best_score = 1e30;
+  constexpr int kCandidates[3] = {1, 2, 4};
+  for (int ci = 0; ci < 3; ++ci) {
+    int s = kCandidates[ci];
+    if (s > 1 && (num_kb < s || K < 1024)) {
+      continue;
+    }
+    if (s == 4 && num_kb < 8) {
+      continue;
+    }
+    int groups = 4 / s;
+    int nts_per_cta = single_nt ? groups : (groups * 2);
+    int64_t n_ctas = (num_nt + nts_per_cta - 1) / nts_per_cta;
+    int64_t total_ctas = grid_blocks * n_ctas;
+
+    int64_t waves = (total_ctas + wave_cap - 1) / wave_cap;
+    double wave_eff =
+        static_cast<double>(total_ctas) / static_cast<double>(waves * wave_cap);
+
+    double cps = static_cast<double>(total_ctas) / static_cast<double>(sm_count);
+    double eff_cps = std::min(cps, static_cast<double>(kCtasPerSm));
+    double occ_eff = eff_cps / (eff_cps + 2.5);
+
+    int max_kb = (num_kb + s - 1) / s;
+    double k_eff = static_cast<double>(num_kb) / static_cast<double>(s * max_kb);
+    double div_pen = ((num_kb % s) == 0) ? 1.0 : 1.06;
+
+    double split_pen = 1.0;
+    if (s == 2) {
+      split_pen = 1.08 + 0.8 / std::max(1.0, static_cast<double>(max_kb));
+    } else if (s == 4) {
+      split_pen = 1.22 + 1.6 / std::max(1.0, static_cast<double>(max_kb));
+    }
+
+    double extra_wave_pen = 1.0;
+    if (s > 1 && total_ctas > wave_cap * 2) {
+      extra_wave_pen = 1.0 + 0.04 * static_cast<double>(waves - 2);
+    }
+
+    double score = (split_pen * div_pen * extra_wave_pen) / (occ_eff * wave_eff * k_eff);
+    if (score < best_score) {
+      best_score = score;
+      best_s = s;
+    }
   }
-  return 1;
+  return best_s;
 }
 
 template <int BandId, int kSplits, bool kBlock4>
@@ -2814,15 +2854,18 @@ static_assert(sizeof(MoeMma16x32Split4Smem) == 12416u &&
 bool use_mma16x32_split4(
     int64_t K, int num_kb, int k64_per_kb, int64_t grid_blocks, int sm_count,
     bool has_compacted = false, int64_t dense_grid_blocks = 0) {
-  if (k64_per_kb != 2 || grid_blocks > static_cast<int64_t>(sm_count) * 3) return false;
+  int64_t max_blocks = has_compacted ? 512 : (static_cast<int64_t>(sm_count) * 3);
+  if (k64_per_kb != 2 || grid_blocks > max_blocks) return false;
   if (num_kb >= 4 && K >= 2048) return true;
   if (has_compacted && num_kb >= 8 && K >= 1024 && dense_grid_blocks <= 32) return true;
   return false;
 }
 
-bool use_moe_hybrid16(int num_kb, int k64_per_kb, int64_t grid_blocks, int sm_count) {
-  return (k64_per_kb == 2) && (num_kb >= 1) &&
-         (grid_blocks <= static_cast<int64_t>(sm_count) * 3);
+bool use_moe_hybrid16(
+    int num_kb, int k64_per_kb, int64_t grid_blocks, int sm_count,
+    bool has_compacted = false) {
+  int64_t max_blocks = has_compacted ? 512 : (static_cast<int64_t>(sm_count) * 3);
+  return (k64_per_kb == 2) && (num_kb >= 1) && (grid_blocks <= max_blocks);
 }
 
 template <int CodeId>
@@ -3955,7 +3998,11 @@ void launch_moe_packed_impl(
     int64_t block_size,
     int64_t code_id,
     double unit,
-    int64_t a8_block_size) {
+    int64_t a8_block_size,
+    const std::optional<torch::Tensor>& sparse_bids = std::nullopt,
+    const std::optional<torch::Tensor>& dense_bids = std::nullopt,
+    const std::optional<torch::Tensor>& bucket_counts = std::nullopt,
+    bool unique_experts_per_token = false) {
   TORCH_CHECK(out.is_cuda() && a_i8.is_cuda() && streams.is_cuda() && s_row.is_cuda(),
               "moe_packed_gemm: inputs must be CUDA");
   TORCH_CHECK(out.is_contiguous(), "moe_packed_gemm: out must be contiguous");
@@ -4038,13 +4085,45 @@ void launch_moe_packed_impl(
     } else if (use_mma16) {
       int k64_per_kb = static_cast<int>(eff_a8 / 64);
       int dev_idx = out.device().index();
-      int sm_count = get_cached_sm_count(dev_idx);
-      bool do_hybrid = use_moe_hybrid16(num_kb, k64_per_kb, grid_blocks, sm_count);
+      int sm_count = fitq2_get_effective_sm_count(dev_idx);
+      bool buckets_provided =
+          sparse_bids.has_value() && dense_bids.has_value() && bucket_counts.has_value();
+      bool do_hybrid = use_moe_hybrid16(num_kb, k64_per_kb, grid_blocks, sm_count, buckets_provided);
+      bool skip_mma =
+          do_hybrid && ((num_valid_slots < 3) || (unique_experts_per_token && num_valid_tokens <= 2));
+      bool has_compacted = do_hybrid && buckets_provided;
+
+      torch::Tensor sp_bids_c, dn_bids_c, bcnt_c;
+      const int32_t* sp_map_ptr = nullptr;
+      const int32_t* sp_cnt_ptr = nullptr;
+      const int32_t* dn_map_ptr = nullptr;
+      const int32_t* dn_cnt_ptr = nullptr;
+      int64_t sparse_grid_blocks = grid_blocks;
+      int64_t dense_grid_blocks = grid_blocks;
+      if (has_compacted) {
+        TORCH_CHECK(sparse_bids->is_cuda() && dense_bids->is_cuda() && bucket_counts->is_cuda(),
+                    "moe_packed_gemm: sparse_bids, dense_bids, and bucket_counts must be CUDA");
+        sp_bids_c = sparse_bids->to(torch::kInt32).contiguous();
+        dn_bids_c = dense_bids->to(torch::kInt32).contiguous();
+        bcnt_c = bucket_counts->to(torch::kInt32).contiguous();
+        TORCH_CHECK(bcnt_c.numel() >= 2,
+                    "moe_packed_gemm: bucket_counts must have at least 2 elements");
+        sp_map_ptr = sp_bids_c.data_ptr<int32_t>();
+        sp_cnt_ptr = bcnt_c.data_ptr<int32_t>();
+        dn_map_ptr = dn_bids_c.data_ptr<int32_t>();
+        dn_cnt_ptr = bcnt_c.data_ptr<int32_t>() + 1;
+        sparse_grid_blocks = std::min<int64_t>(grid_blocks, sp_bids_c.numel());
+        dense_grid_blocks =
+            std::min<int64_t>(dn_bids_c.numel(), std::max<int64_t>(1, num_valid_slots / 3));
+      }
+
       int min_valid = do_hybrid ? 3 : 1;
+      bool do_split4 = use_mma16x32_split4(
+          K, num_kb, k64_per_kb, grid_blocks, sm_count, has_compacted, dense_grid_blocks);
 
       cudaStream_t mma_stream = stream;
       MoeAuxStreamState* aux = nullptr;
-      if (do_hybrid) {
+      if (do_hybrid && !skip_mma) {
         auto& st = get_moe_aux_stream(dev_idx, stream);
         if (st.stream != nullptr) {
           aux = &st;
@@ -4058,40 +4137,45 @@ void launch_moe_packed_impl(
 
       // Launch dense MMA first on aux_stream (longest-job-first), then sparse16 on main stream
       // so tiny sparse CTAs backfill any partial wave on the same SMs concurrently.
-      if (use_mma16x32_split4(K, num_kb, k64_per_kb, grid_blocks, sm_count)) {
-        int num_n_ctas = static_cast<int>((N + 31) / 32);
-        dim3 grid = make_moe_grid3d(num_n_ctas, grid_blocks);
-        moe_packed_gemm_mma16x32_split4_kernel<kCode><<<grid, dim3(128), 0, mma_stream>>>(
-            a_c.data_ptr<int8_t>(), sc_c.data_ptr<float>(), st_c.data_ptr<float>(),
-            reinterpret_cast<const uint32_t*>(w_c.data_ptr()),
-            expert_offsets_ptr, expert_code_ids_ptr, sr_c.data_ptr<float>(),
-            sid_c.data_ptr<int32_t>(), eid_c.data_ptr<int32_t>(), ntp_c.data_ptr<int32_t>(),
-            tw_ptr, out.data_ptr(), out_dt,
-            static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
-            num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
-            static_cast<int>(grid_blocks), unit_f, min_valid);
-      } else {
-        int num_n_ctas = static_cast<int>((N + 127) / 128);
-        dim3 grid = make_moe_grid3d(num_n_ctas, grid_blocks);
-        moe_packed_gemm_mma16x128_kernel<kCode><<<grid, dim3(128), 0, mma_stream>>>(
-            a_c.data_ptr<int8_t>(), sc_c.data_ptr<float>(), st_c.data_ptr<float>(),
-            reinterpret_cast<const uint32_t*>(w_c.data_ptr()),
-            expert_offsets_ptr, expert_code_ids_ptr, sr_c.data_ptr<float>(),
-            sid_c.data_ptr<int32_t>(), eid_c.data_ptr<int32_t>(), ntp_c.data_ptr<int32_t>(),
-            tw_ptr, out.data_ptr(), out_dt,
-            static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
-            num_kb, k64_per_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
-            static_cast<int>(grid_blocks), unit_f, min_valid);
+      if (!skip_mma) {
+        if (do_split4) {
+          int num_n_ctas = static_cast<int>((N + 31) / 32);
+          dim3 grid = make_moe_grid3d(num_n_ctas, dense_grid_blocks);
+          moe_packed_gemm_mma16x32_split4_kernel<kCode><<<grid, dim3(128), 0, mma_stream>>>(
+              a_c.data_ptr<int8_t>(), sc_c.data_ptr<float>(), st_c.data_ptr<float>(),
+              reinterpret_cast<const uint32_t*>(w_c.data_ptr()),
+              expert_offsets_ptr, expert_code_ids_ptr, sr_c.data_ptr<float>(),
+              sid_c.data_ptr<int32_t>(), eid_c.data_ptr<int32_t>(), ntp_c.data_ptr<int32_t>(),
+              tw_ptr, out.data_ptr(), out_dt,
+              static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+              num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+              static_cast<int>(dense_grid_blocks), unit_f, min_valid,
+              dn_map_ptr, dn_cnt_ptr);
+        } else {
+          int num_n_ctas = static_cast<int>((N + 127) / 128);
+          dim3 grid = make_moe_grid3d(num_n_ctas, dense_grid_blocks);
+          moe_packed_gemm_mma16x128_kernel<kCode><<<grid, dim3(128), 0, mma_stream>>>(
+              a_c.data_ptr<int8_t>(), sc_c.data_ptr<float>(), st_c.data_ptr<float>(),
+              reinterpret_cast<const uint32_t*>(w_c.data_ptr()),
+              expert_offsets_ptr, expert_code_ids_ptr, sr_c.data_ptr<float>(),
+              sid_c.data_ptr<int32_t>(), eid_c.data_ptr<int32_t>(), ntp_c.data_ptr<int32_t>(),
+              tw_ptr, out.data_ptr(), out_dt,
+              static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
+              num_kb, k64_per_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
+              static_cast<int>(dense_grid_blocks), unit_f, min_valid,
+              dn_map_ptr, dn_cnt_ptr);
+        }
       }
 
       if (do_hybrid) {
         constexpr bool kSingleNt = (FitqCodeTraits<kCode>::kW >= 16);
-        int splits = choose_moe_gemv_splits(K, num_kb, num_nt, grid_blocks, kSingleNt, sm_count);
+        int splits = choose_moe_gemv_splits(
+            K, num_kb, num_nt, sparse_grid_blocks, kSingleNt, sm_count);
         if (splits > 1 && num_kb < splits) splits = 1;
         int groups = 4 / splits;
         int nts_per_cta = kSingleNt ? groups : (groups * 2);
         int num_n_sp = static_cast<int>((num_nt + nts_per_cta - 1) / nts_per_cta);
-        dim3 grid_sp = make_moe_grid3d(num_n_sp, grid_blocks);
+        dim3 grid_sp = make_moe_grid3d(num_n_sp, sparse_grid_blocks);
         auto launch_sp = [&](auto splits_tag) {
           constexpr int kSp = decltype(splits_tag)::value;
           moe_packed_gemv_sparse16_kernel<kCode, kSp><<<grid_sp, 128, 0, stream>>>(
@@ -4102,7 +4186,8 @@ void launch_moe_packed_impl(
               tw_ptr, out.data_ptr(), out_dt,
               static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
               num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
-              static_cast<int>(grid_blocks), unit_f);
+              static_cast<int>(sparse_grid_blocks), unit_f,
+              sp_map_ptr, sp_cnt_ptr);
         };
         if (splits == 4) launch_sp(std::integral_constant<int, 4>{});
         else if (splits == 2) launch_sp(std::integral_constant<int, 2>{});
@@ -4119,7 +4204,7 @@ void launch_moe_packed_impl(
       // Adaptive CTA Split-K in {1, 2, 4} + kSingleNt (T::kW >= 16) + kBlock4 specialization.
       constexpr bool kSingleNt = (FitqCodeTraits<kCode>::kW >= 16);
       int kt_per_kb = static_cast<int>(eff_a8 / 16);
-      int sm_count = get_cached_sm_count(out.device().index());
+      int sm_count = fitq2_get_effective_sm_count(out.device().index());
       int splits = choose_moe_gemv_splits(K, num_kb, num_nt, grid_blocks, kSingleNt, sm_count);
       int groups = 4 / splits;
       int nts_per_cta = kSingleNt ? groups : (groups * 2);
@@ -4170,7 +4255,11 @@ torch::Tensor moe_packed_gemm(
     int64_t code_id,
     double unit,
     int64_t a8_block_size,
-    c10::ScalarType out_dtype) {
+    c10::ScalarType out_dtype,
+    const std::optional<torch::Tensor>& sparse_bids,
+    const std::optional<torch::Tensor>& dense_bids,
+    const std::optional<torch::Tensor>& bucket_counts,
+    bool unique_experts_per_token) {
   TORCH_CHECK(streams.dim() == 4, "moe_packed_gemm: streams must be [E, K/16, N/16, W]");
   TORCH_CHECK(streams.size(0) == s_row.size(0),
               "moe_packed_gemm: streams.size(0)=", streams.size(0), " != s_row.size(0)=", s_row.size(0));
@@ -4182,7 +4271,8 @@ torch::Tensor moe_packed_gemm(
   launch_moe_packed_impl(
       out, a_i8, scale, s_tok, streams, nullptr, nullptr, s_row,
       sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights,
-      num_valid_tokens, top_k, a_row_div, block_size, code_id, unit, a8_block_size);
+      num_valid_tokens, top_k, a_row_div, block_size, code_id, unit, a8_block_size,
+      sparse_bids, dense_bids, bucket_counts, unique_experts_per_token);
   return out;
 }
 
@@ -4383,25 +4473,34 @@ void moe_packed_gemm_mixed_fused_into(
   if (use_mma16) {
     int k64_per_kb = static_cast<int>(eff_a8 / 64);
     int dev_idx = out.device().index();
-    int sm_count = get_cached_sm_count(dev_idx);
-    bool do_hybrid = use_moe_hybrid16(num_kb, k64_per_kb, grid_blocks, sm_count);
-    bool skip_mma = do_hybrid && ((num_valid_slots < 3) || (unique_experts_per_token && num_valid_tokens <= 2));
-    bool has_compacted = do_hybrid && sparse_bids.has_value() && dense_bids.has_value() && bucket_counts.has_value();
+    int sm_count = fitq2_get_effective_sm_count(dev_idx);
+    bool buckets_provided =
+        sparse_bids.has_value() && dense_bids.has_value() && bucket_counts.has_value();
+    bool do_hybrid = use_moe_hybrid16(num_kb, k64_per_kb, grid_blocks, sm_count, buckets_provided);
+    bool skip_mma =
+        do_hybrid && ((num_valid_slots < 3) || (unique_experts_per_token && num_valid_tokens <= 2));
+    bool has_compacted = do_hybrid && buckets_provided;
 
     torch::Tensor sp_bids_c, dn_bids_c, bcnt_c;
     const int32_t* sp_map_ptr = nullptr;
     const int32_t* sp_cnt_ptr = nullptr;
     const int32_t* dn_map_ptr = nullptr;
     const int32_t* dn_cnt_ptr = nullptr;
+    int64_t sparse_grid_blocks = grid_blocks;
     int64_t dense_grid_blocks = grid_blocks;
     if (has_compacted) {
+      TORCH_CHECK(sparse_bids->is_cuda() && dense_bids->is_cuda() && bucket_counts->is_cuda(),
+                  "moe_packed_gemm_mixed_fused_into: sparse_bids, dense_bids, and bucket_counts must be CUDA");
       sp_bids_c = sparse_bids->to(torch::kInt32).contiguous();
       dn_bids_c = dense_bids->to(torch::kInt32).contiguous();
       bcnt_c = bucket_counts->to(torch::kInt32).contiguous();
+      TORCH_CHECK(bcnt_c.numel() >= 2,
+                  "moe_packed_gemm_mixed_fused_into: bucket_counts must have at least 2 elements");
       sp_map_ptr = sp_bids_c.data_ptr<int32_t>();
       sp_cnt_ptr = bcnt_c.data_ptr<int32_t>();
       dn_map_ptr = dn_bids_c.data_ptr<int32_t>();
       dn_cnt_ptr = bcnt_c.data_ptr<int32_t>() + 1;
+      sparse_grid_blocks = std::min<int64_t>(grid_blocks, sp_bids_c.numel());
       dense_grid_blocks = std::min<int64_t>(dn_bids_c.numel(), std::max<int64_t>(1, num_valid_slots / 3));
     }
 
@@ -4448,12 +4547,13 @@ void moe_packed_gemm_mixed_fused_into(
         }
         if (do_hybrid) {
           constexpr bool kSingleNt = (FitqCodeTraits<kCode>::kW >= 16);
-          int splits = choose_moe_gemv_splits(K, num_kb, num_nt, grid_blocks, kSingleNt, sm_count);
+          int splits = choose_moe_gemv_splits(
+              K, num_kb, num_nt, sparse_grid_blocks, kSingleNt, sm_count);
           if (splits > 1 && num_kb < splits) splits = 1;
           int groups = 4 / splits;
           int nts_per_cta = kSingleNt ? groups : (groups * 2);
           int num_n_sp = static_cast<int>((num_nt + nts_per_cta - 1) / nts_per_cta);
-          dim3 grid_sp = make_moe_grid3d(num_n_sp, grid_blocks);
+          dim3 grid_sp = make_moe_grid3d(num_n_sp, sparse_grid_blocks);
           auto launch_sp = [&](auto splits_tag) {
             constexpr int kSp = decltype(splits_tag)::value;
             moe_packed_gemv_sparse16_kernel<kCode, kSp><<<grid_sp, 128, 0, stream>>>(
@@ -4461,7 +4561,7 @@ void moe_packed_gemm_mixed_fused_into(
                 sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
                 static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
                 num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
-                static_cast<int>(grid_blocks), units.u[cid],
+                static_cast<int>(sparse_grid_blocks), units.u[cid],
                 sp_map_ptr, sp_cnt_ptr);
           };
           if (splits == 4) launch_sp(std::integral_constant<int, 4>{});
@@ -4494,12 +4594,13 @@ void moe_packed_gemm_mixed_fused_into(
       }
       if (do_hybrid) {
         constexpr bool kSingleNt = moe_band_is_single_nt<kBand>();
-        int splits = choose_moe_gemv_splits(K, num_kb, num_nt, grid_blocks, kSingleNt, sm_count);
+        int splits = choose_moe_gemv_splits(
+            K, num_kb, num_nt, sparse_grid_blocks, kSingleNt, sm_count);
         if (splits > 1 && num_kb < splits) splits = 1;
         int groups = 4 / splits;
         int nts_per_cta = kSingleNt ? groups : (groups * 2);
         int num_n_sp = static_cast<int>((num_nt + nts_per_cta - 1) / nts_per_cta);
-        dim3 grid_sp = make_moe_grid3d(num_n_sp, grid_blocks);
+        dim3 grid_sp = make_moe_grid3d(num_n_sp, sparse_grid_blocks);
         auto launch_sp = [&](auto splits_tag) {
           constexpr int kSp = decltype(splits_tag)::value;
           moe_packed_gemv_sparse16_mixed_band_kernel<kBand, kSp><<<grid_sp, 128, 0, stream>>>(
@@ -4507,7 +4608,7 @@ void moe_packed_gemm_mixed_fused_into(
               sid_ptr, eid_ptr, ntp_ptr, tw_ptr, out_ptr, out_dt,
               static_cast<int>(E), static_cast<int>(N), static_cast<int>(K),
               num_kb, static_cast<int>(num_valid_slots), static_cast<int>(a_row_div),
-              static_cast<int>(grid_blocks), units,
+              static_cast<int>(sparse_grid_blocks), units,
               sp_map_ptr, sp_cnt_ptr);
         };
         if (splits == 4) launch_sp(std::integral_constant<int, 4>{});
@@ -4542,7 +4643,7 @@ void moe_packed_gemm_mixed_fused_into(
   }
 
   int kt_per_kb = static_cast<int>(eff_a8 / 16);
-  int sm_count = get_cached_sm_count(out.device().index());
+  int sm_count = fitq2_get_effective_sm_count(out.device().index());
   bool block4_base = (block_size <= 4) && (kt_per_kb == 8);
 
   auto launch_single = [&](int cid) {

@@ -134,6 +134,42 @@ def _extract_part_kind(weight_name: str) -> str:
     raise FitqManifestError(f"Unexpected FITQ MoE weight name: {weight_name!r}")
 
 
+def _can_use_fused_prep_16(
+    *,
+    w13_split: bool,
+    w13_rot_in: int,
+    w13_a8_block: int,
+    hidden_size: int,
+    block_size: int,
+    routed_slots: int,
+    num_local_experts: int,
+    w13_is_uniform_plain8: bool,
+) -> bool:
+    """Return True iff single-launch `moe_prep_rot_align_16` + Pigeonhole is eligible.
+
+    All 8 conditions must hold simultaneously:
+      1. W13 is fused (`not w13_split`)
+      2. W13 input rotation is block-128 (`w13_rot_in == 128`, A8 path active)
+      3. W13 A8 quantization block size is 128 (`w13_a8_block == 128`)
+      4. `hidden_size > 0` and `(hidden_size % 128) == 0`
+      5. Aligned MoE `block_size == 16`
+      6. `0 < routed_slots <= 512` (1-CTA shared-memory classify cap)
+      7. `1 <= num_local_experts <= 512` (1-CTA shared-memory histogram cap)
+      8. W13 is not uniform plain8 (`not w13_is_uniform_plain8`)
+    """
+    return (
+        not w13_split
+        and w13_rot_in == 128
+        and w13_a8_block == 128
+        and hidden_size > 0
+        and (hidden_size % 128) == 0
+        and block_size == 16
+        and 0 < routed_slots <= 512
+        and 1 <= num_local_experts <= 512
+        and not w13_is_uniform_plain8
+    )
+
+
 class FitqMoEMethod(FusedMoEMethodBase):
     """FITQ 2.0 grouped MoE method (M1 uniform + M2 mixed codes/plain8, CUDA Graph safe)."""
 
@@ -874,6 +910,10 @@ class FitqMoEMethod(FusedMoEMethodBase):
         out_dtype: torch.dtype,
         zero_init_for_ep: bool,
         bf16_rot_out: bool = False,
+        sparse_bids: torch.Tensor | None = None,
+        dense_bids: torch.Tensor | None = None,
+        bucket_counts: torch.Tensor | None = None,
+        unique_experts_per_token: bool = False,
     ) -> tuple[torch.Tensor, bool]:
         """Run one MoE projection group; returns `(out, may_have_uninit_ep_slots)`."""
         gemm_dtype = (
@@ -907,6 +947,10 @@ class FitqMoEMethod(FusedMoEMethodBase):
                     group.uniform_unit,
                     a8_block,
                     gemm_dtype,
+                    sparse_bids=sparse_bids,
+                    dense_bids=dense_bids,
+                    bucket_counts=bucket_counts,
+                    unique_experts_per_token=unique_experts_per_token,
                 )
                 return out, zero_init_for_ep
 
@@ -962,6 +1006,10 @@ class FitqMoEMethod(FusedMoEMethodBase):
                     code_mask,
                     code_units,
                     a8_block,
+                    sparse_bids=sparse_bids,
+                    dense_bids=dense_bids,
+                    bucket_counts=bucket_counts,
+                    unique_experts_per_token=unique_experts_per_token,
                 )
             if getattr(layer, f"_fitq_{tag}_local_has_plain8"):
                 q_flat = getattr(layer, f"{tag}_q")
@@ -1104,12 +1152,48 @@ class FitqMoEMethod(FusedMoEMethodBase):
         #   slots >  24*E : block_size=64 (8-warp mma64x128 V3.5 + mi_mask + BAND fusion + 64B BF16 epilogue)
         routed_slots = M * top_k
         block_size = 16 if routed_slots <= 24 * layer.global_num_experts else 64
-        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-            topk_ids,
-            block_size,
-            layer.global_num_experts,
-            expert_map=layer.expert_map,
+        use_fused_prep = self.w13_group is not None and _can_use_fused_prep_16(
+            w13_split=self.w13_split,
+            w13_rot_in=self.w13_group.rot_in,
+            w13_a8_block=layer._fitq_w13_a8_block,
+            hidden_size=hidden_size,
+            block_size=block_size,
+            routed_slots=routed_slots,
+            num_local_experts=layer._fitq_num_local_experts,
+            w13_is_uniform_plain8=self.w13_group.is_uniform_plain8,
         )
+
+        a8_w13_prefused: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        sparse_bids: torch.Tensor | None = None
+        dense_bids: torch.Tensor | None = None
+        bucket_counts: torch.Tensor | None = None
+        if use_fused_prep:
+            (
+                a13_p,
+                sc13_p,
+                st13_p,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                sparse_bids,
+                dense_bids,
+                bucket_counts,
+            ) = ops.moe_prep_rot_align_16(
+                x,
+                layer.fitq_w13_sign_in,
+                topk_ids,
+                layer.expert_map,
+                layer.global_num_experts,
+                layer._fitq_num_local_experts,
+            )
+            a8_w13_prefused = (a13_p, sc13_p, st13_p)
+        else:
+            sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+                topk_ids,
+                block_size,
+                layer.global_num_experts,
+                expert_map=layer.expert_map,
+            )
 
         # Compute flat_local_experts once when needed for EP masking, inv_rot_out, or per-expert w2 sign_in.
         need_flat_local = (
@@ -1158,8 +1242,8 @@ class FitqMoEMethod(FusedMoEMethodBase):
         act_out: torch.Tensor | None = None
         if not self.w13_split:
             assert self.w13_group is not None
-            a8_w13: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-            if self.w13_group.rot_in > 1:
+            a8_w13: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = a8_w13_prefused
+            if a8_w13 is None and self.w13_group.rot_in > 1:
                 a13, sc13, st13, _ = ops.rot_a8_quant(
                     x,
                     layer.fitq_w13_sign_in,
@@ -1187,6 +1271,10 @@ class FitqMoEMethod(FusedMoEMethodBase):
                 out_dtype,
                 has_ep,
                 bf16_rot_out=can_fuse_mid_silu,
+                sparse_bids=sparse_bids,
+                dense_bids=dense_bids,
+                bucket_counts=bucket_counts,
+                unique_experts_per_token=False,
             )
             if can_fuse_mid_silu:
                 assert flat_local_experts is not None
@@ -1375,6 +1463,10 @@ class FitqMoEMethod(FusedMoEMethodBase):
             out_dtype,
             has_ep,
             bf16_rot_out=can_fuse_w2_combine,
+            sparse_bids=sparse_bids,
+            dense_bids=dense_bids,
+            bucket_counts=bucket_counts,
+            unique_experts_per_token=False,
         )
 
         if can_fuse_w2_combine:

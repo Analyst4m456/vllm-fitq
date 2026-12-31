@@ -3,6 +3,7 @@
 // dp4a GEMV, block-dot conformance kernel, unrotated A16 matmul, plain8, packed dequant,
 // and Zero-SMEM vectorized int8row/packedrow LM-head kernels (P1 V3).
 #include "fitq2_decode.cuh"
+#include "fitq2_device_tuning.cuh"
 #include "fitq2_ops.h"
 
 #include <ATen/cuda/CUDAContext.h>
@@ -16,18 +17,6 @@
 
 namespace vllm_fitq {
 namespace {
-
-int get_cached_sm_count(int device_idx) {
-  static int cache[64] = {0};
-  if (device_idx >= 0 && device_idx < 64 && cache[device_idx] > 0) {
-    return cache[device_idx];
-  }
-  int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-  if (device_idx >= 0 && device_idx < 64) {
-    cache[device_idx] = sm_count;
-  }
-  return sm_count;
-}
 
 __device__ __forceinline__ float load_f32(const float* p, int64_t i) { return p[i]; }
 __device__ __forceinline__ float load_f32(const __half* p, int64_t i) { return __half2float(p[i]); }
@@ -1773,7 +1762,7 @@ torch::Tensor packed_gemv(
 
   c10::cuda::CUDAGuard device_guard(a_c.device());
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  int sm_count = get_cached_sm_count(a_c.device().index());
+  int sm_count = fitq2_get_effective_sm_count(a_c.device().index());
 
   int W_code = static_cast<int>(w_c.size(2));
   int n_blocks = (W_code >= 16) ? static_cast<int>(num_nt) : static_cast<int>((num_nt + 1) / 2);
@@ -1923,7 +1912,7 @@ torch::Tensor packed_a16_matmul(
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   if (M <= 4) {
-    int sm_count = get_cached_sm_count(x_c.device().index());
+    int sm_count = fitq2_get_effective_sm_count(x_c.device().index());
     int n_blocks = static_cast<int>((num_nt + 3) / 4);
     int W_code = static_cast<int>(w_c.size(2));
     int split_k = choose_split_k_global(
@@ -2053,7 +2042,7 @@ torch::Tensor plain8_a8_matmul(
 
   c10::cuda::CUDAGuard device_guard(a_c.device());
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  int sm_count = get_cached_sm_count(a_c.device().index());
+  int sm_count = fitq2_get_effective_sm_count(a_c.device().index());
 
   constexpr int kWarpsPerBlock = 4;
   int n_blocks = static_cast<int>((N + kWarpsPerBlock - 1) / kWarpsPerBlock);
@@ -2114,7 +2103,7 @@ torch::Tensor plain8_a16_matmul(
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   if (M <= kGemvMaxM) {
-    int sm_count = get_cached_sm_count(x_c.device().index());
+    int sm_count = fitq2_get_effective_sm_count(x_c.device().index());
     constexpr int kWarpsPerBlock = 4;
     int n_blocks = static_cast<int>((N + kWarpsPerBlock - 1) / kWarpsPerBlock);
     int num_kt = static_cast<int>(std::max<int64_t>(1, K / 16));

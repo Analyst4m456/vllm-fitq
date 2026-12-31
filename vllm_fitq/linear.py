@@ -177,6 +177,7 @@ class FitqLinearMethod(LinearMethodBase):
         layer._fitq_is_row_parallel = is_row_parallel
         layer._fitq_is_replicated = is_replicated
         layer._fitq_is_vocab_parallel = is_vocab_parallel
+        layer._fitq_params_dtype = params_dtype
 
         # Resolve effective A8 block size for this partition's K.
         man = self.quant_config.manifest
@@ -667,6 +668,182 @@ class FitqLinearMethod(LinearMethodBase):
                 else:
                     setattr(layer, f"fitq_sign_in_{idx}", None)
 
+    @staticmethod
+    def _compute_s_tok_from_a8(
+        a_i8: torch.Tensor,
+        scale: torch.Tensor,
+        a8_block: int,
+    ) -> torch.Tensor:
+        """Compute factored-centre token sum `sum_b scale[m, b] * sum_{k in b} a_i8[m, k]`."""
+        m_rows, k_dim = a_i8.shape
+        eff_a8 = k_dim if a8_block <= 0 else a8_block
+        if eff_a8 <= 0 or (k_dim % eff_a8) != 0:
+            raise ValueError(
+                f"a_i8 K={k_dim} must be divisible by effective a8_block={eff_a8}"
+            )
+        num_blocks = k_dim // eff_a8
+        if scale.shape != (m_rows, num_blocks):
+            raise ValueError(
+                f"x_scale shape {tuple(scale.shape)} != expected {(m_rows, num_blocks)}"
+            )
+        block_sum = a_i8.view(m_rows, num_blocks, eff_a8).sum(dim=-1, dtype=torch.int32)
+        return (scale.to(torch.float32) * block_sum.to(torch.float32)).sum(dim=-1)
+
+    def _apply_uniform_a8(
+        self,
+        layer: torch.nn.Module,
+        a_i8: torch.Tensor,
+        scale: torch.Tensor,
+        s_tok: torch.Tensor | None,
+        a8_block: int,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        matmul_dtype = torch.float32 if self.rot_out > 1 else out_dtype
+        if self.kind == "packed":
+            assert self.base_spec is not None
+            if s_tok is None:
+                s_tok = self._compute_s_tok_from_a8(a_i8, scale, a8_block)
+            y = ops.packed_matmul(
+                a_i8,
+                scale,
+                s_tok,
+                layer.streams,
+                layer.s_row,
+                self.base_spec.code_id,
+                self.base_unit,
+                a8_block_size=a8_block,
+                out_dtype=matmul_dtype,
+            )
+        else:  # plain8
+            y = ops.plain8_a8_matmul(
+                a_i8, scale, layer.q, layer.s_row, a8_block, matmul_dtype
+            )
+        if self.rot_out > 1:
+            y = ops.inv_rot_out(y, layer.out_signs, self.rot_out, out_dtype)
+        return y
+
+    def apply_a8(
+        self,
+        layer: torch.nn.Module,
+        x_a8: torch.Tensor,
+        x_scale: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        *,
+        s_tok: torch.Tensor | None = None,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Apply FITQ linear projection directly to pre-rotated dynamic A8 inputs.
+
+        Intended for eager callers that have already fused sign_in + Sylvester
+        FWHT + block-A8 quantization (e.g., via ``fitq2_rot_epilogue.cuh``).
+        Reuses the exact same ``ops.packed_matmul`` / ``ops.plain8_a8_matmul``
+        and ``ops.inv_rot_out`` path as :meth:`apply`.
+
+        Args:
+            layer: vLLM linear layer owning FITQ weights.
+            x_a8: Pre-rotated ``torch.int8`` activations of shape ``[..., K]``.
+            x_scale: Per-block FP32 quantization scales of shape ``[..., K // b_a8]``.
+            bias: Optional output bias tensor.
+            s_tok: Optional precomputed FP32 token sums ``[...]`` for factored
+                centre subtraction; computed from ``(x_a8, x_scale)`` if omitted.
+            out_dtype: Target output dtype; inferred from ``bias``,
+                ``layer.params_dtype``, or ``torch.bfloat16`` when ``None``.
+        """
+        if x_a8.dtype != torch.int8:
+            raise ValueError(f"{self.prefix}.apply_a8: expected int8 x_a8, got {x_a8.dtype}")
+
+        orig_shape = x_a8.shape
+        k_dim = orig_shape[-1]
+        a_i8 = x_a8.reshape(-1, k_dim)
+        m_rows = a_i8.shape[0]
+        a8_block = layer._fitq_a8_block_size
+        eff_a8 = k_dim if a8_block <= 0 else a8_block
+        if eff_a8 <= 0 or (k_dim % eff_a8) != 0:
+            raise ValueError(
+                f"{self.prefix}.apply_a8: K={k_dim} not divisible by a8_block={eff_a8}"
+            )
+        num_blocks = k_dim // eff_a8
+        scale = x_scale.reshape(m_rows, num_blocks)
+        if scale.dtype != torch.float32:
+            scale = scale.to(torch.float32)
+
+        s_tok_1d: torch.Tensor | None = None
+        if s_tok is not None:
+            s_tok_1d = s_tok.reshape(m_rows)
+            if s_tok_1d.dtype != torch.float32:
+                s_tok_1d = s_tok_1d.to(torch.float32)
+
+        if out_dtype is None:
+            if bias is not None:
+                out_dtype = bias.dtype
+            elif getattr(layer, "params_dtype", None) is not None:
+                out_dtype = layer.params_dtype
+            elif getattr(layer, "_fitq_params_dtype", None) is not None:
+                out_dtype = layer._fitq_params_dtype
+            else:
+                out_dtype = torch.bfloat16
+
+        if self.is_uniform_fused:
+            if self.rot_in <= 1:
+                raise ValueError(
+                    f"{self.prefix}.apply_a8: layer has rot_in={self.rot_in} (A16 path); "
+                    "pre-rotated A8 input requires rot_in > 1"
+                )
+            y = self._apply_uniform_a8(layer, a_i8, scale, s_tok_1d, a8_block, out_dtype)
+        else:
+            ref_rot = self.records[0].rot_in
+            ref_sign = self.records[0].sign_in
+            if ref_rot <= 1 or any(
+                r.kind not in ("packed", "plain8")
+                or r.rot_in != ref_rot
+                or r.sign_in != ref_sign
+                for r in self.records
+            ):
+                raise ValueError(
+                    f"{self.prefix}.apply_a8: heterogeneous layer requires all shards to be "
+                    "packed/plain8 sharing a single (rot_in > 1, sign_in)"
+                )
+            needs_packed = any(r.kind == "packed" for r in self.records)
+            if needs_packed and s_tok_1d is None:
+                s_tok_1d = self._compute_s_tok_from_a8(a_i8, scale, a8_block)
+
+            parts: list[torch.Tensor] = []
+            for idx, rec in enumerate(self.records):
+                sub_matmul_dtype = torch.float32 if rec.rot_out > 1 else out_dtype
+                sr = getattr(layer, f"s_row_{idx}")
+                if rec.kind == "packed":
+                    spec = self.sub_specs[idx]
+                    assert spec is not None and s_tok_1d is not None
+                    st = getattr(layer, f"streams_{idx}")
+                    part_y = ops.packed_matmul(
+                        a_i8,
+                        scale,
+                        s_tok_1d,
+                        st,
+                        sr,
+                        spec.code_id,
+                        self.sub_units[idx],
+                        a8_block_size=a8_block,
+                        out_dtype=sub_matmul_dtype,
+                    )
+                else:  # plain8
+                    q = getattr(layer, f"q_{idx}")
+                    part_y = ops.plain8_a8_matmul(
+                        a_i8, scale, q, sr, a8_block, sub_matmul_dtype
+                    )
+                if rec.rot_out > 1:
+                    out_signs = getattr(layer, f"out_signs_{idx}")
+                    part_y = ops.inv_rot_out(
+                        part_y, out_signs, rec.rot_out, out_dtype
+                    )
+                parts.append(part_y)
+            y = torch.cat(parts, dim=1)
+
+        if bias is not None:
+            y = y + bias
+
+        return y.reshape(*orig_shape[:-1], y.shape[-1])
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -679,29 +856,13 @@ class FitqLinearMethod(LinearMethodBase):
         a8_block = layer._fitq_a8_block_size
 
         if self.is_uniform_fused:
-            matmul_dtype = torch.float32 if self.rot_out > 1 else out_dtype
             if self.rot_in > 1:
                 a_i8, scale, s_tok, _ = ops.rot_a8_quant(
                     x_2d, layer.fitq_sign_in, self.rot_in, a8_block
                 )
-                if self.kind == "packed":
-                    assert self.base_spec is not None
-                    y = ops.packed_matmul(
-                        a_i8,
-                        scale,
-                        s_tok,
-                        layer.streams,
-                        layer.s_row,
-                        self.base_spec.code_id,
-                        self.base_unit,
-                        a8_block_size=a8_block,
-                        out_dtype=matmul_dtype,
-                    )
-                else:  # plain8
-                    y = ops.plain8_a8_matmul(
-                        a_i8, scale, layer.q, layer.s_row, a8_block, matmul_dtype
-                    )
+                y = self._apply_uniform_a8(layer, a_i8, scale, s_tok, a8_block, out_dtype)
             else:
+                matmul_dtype = torch.float32 if self.rot_out > 1 else out_dtype
                 # Unrotated (rot_in == 1): execute in A16 (no dynamic A8).
                 if self.kind == "packed":
                     assert self.base_spec is not None
@@ -716,8 +877,8 @@ class FitqLinearMethod(LinearMethodBase):
                 else:  # plain8
                     y = ops.plain8_a16_matmul(x_2d, layer.q, layer.s_row, matmul_dtype)
 
-            if self.rot_out > 1:
-                y = ops.inv_rot_out(y, layer.out_signs, self.rot_out, out_dtype)
+                if self.rot_out > 1:
+                    y = ops.inv_rot_out(y, layer.out_signs, self.rot_out, out_dtype)
         else:
             # Heterogeneous fused linear: amortize Stage 1 rot_a8_quant across
             # sub-projections that share identical (rot_in, sign_in).

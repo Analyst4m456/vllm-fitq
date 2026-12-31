@@ -9,6 +9,7 @@
 //   per-mi I2F+FFMA FP32 flush overlap + warp-private 0-barrier epilogue
 // - Literal 0xFFFFFFFFu shuffle mask in decode_W_to_B (0 VOTEU/MATCH/BRA.DIV)
 #include "fitq2_decode.cuh"
+#include "fitq2_device_tuning.cuh"
 #include "fitq2_ops.h"
 
 #include <ATen/cuda/CUDAContext.h>
@@ -22,18 +23,6 @@
 
 namespace vllm_fitq {
 namespace {
-
-int get_cached_sm_count_mma(int device_idx) {
-  static int cache[64] = {0};
-  if (device_idx >= 0 && device_idx < 64 && cache[device_idx] > 0) {
-    return cache[device_idx];
-  }
-  int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-  if (device_idx >= 0 && device_idx < 64) {
-    cache[device_idx] = sm_count;
-  }
-  return sm_count;
-}
 
 template <auto KernelFn>
 void ensure_optin_smem(int device_idx, size_t smem_bytes) {
@@ -1489,20 +1478,79 @@ void launch_mma_splitk_reduce(
   }
 }
 
-int choose_mma_split_k(int64_t M, int64_t N, int kBM, int kBN, int num_kb, int total_k64, int num_sms) {
+// Portable host-metadata-only Split-K selector for INT8 Tensor Core MMA.
+// Scores candidate split_k values using only host-known (M, N, K, num_kb, num_sms)
+// by balancing num_kb-divisibility (straggler K-chunk waste), resident wave tail
+// efficiency (`ceil(total_ctas / (num_sms * ctas_per_sm))`), SM concurrency, and
+// Split-K reduction traffic (100% CUDA Graph capture safe).
+int choose_mma_split_k(
+    int64_t M, int64_t N, int kBM, int kBN, int num_kb, int total_k64, int num_sms) {
   int num_m_tiles = static_cast<int>((M + kBM - 1) / kBM);
   int num_n_tiles = static_cast<int>((N + kBN - 1) / kBN);
   int base_ctas = num_m_tiles * num_n_tiles;
-  int target_ctas = (kBM <= 32) ? (4 * num_sms) : (2 * num_sms);
-  int max_k_splits = (num_kb > 1) ? num_kb : total_k64;
+  int ctas_per_sm = (kBM <= 32) ? 4 : 2;
+  int wave_cap = std::max(1, num_sms * ctas_per_sm);
+  int k_units = (num_kb > 1) ? num_kb : total_k64;
 
-  if (base_ctas >= target_ctas || total_k64 < 8) {
+  if (base_ctas <= 0 || num_sms <= 0 || total_k64 < 8 || base_ctas >= wave_cap * 2) {
     return 1;
   }
-  int desired = (target_ctas + base_ctas - 1) / base_ctas;
-  int max_by_k = std::min(max_k_splits, total_k64 / 4);
-  int max_by_mem = static_cast<int>(std::max<int64_t>(1, (32LL << 20) / (M * N * 4)));
-  return std::max(1, std::min({desired, 16, max_by_k, max_by_mem}));
+
+  int max_by_k = std::min(k_units, total_k64 / 4);
+  int max_by_mem = static_cast<int>(
+      std::max<int64_t>(1, (32LL << 20) / std::max<int64_t>(1, M * N * 4)));
+  int max_sk = std::max(1, std::min({16, max_by_k, max_by_mem}));
+  if (max_sk <= 1) {
+    return 1;
+  }
+
+  static constexpr double kUtilSmallM[5] = {0.0, 0.45, 0.75, 0.90, 1.00};
+  static constexpr double kUtilLargeM[3] = {0.0, 0.80, 1.00};
+  const double* util = (kBM <= 32) ? kUtilSmallM : kUtilLargeM;
+  double k_fixed = (num_kb > 1) ? 1.5 : 3.0;
+  double K_elems = static_cast<double>(total_k64) * 64.0;
+  double gemm_bytes = std::max(1.0, 0.5 * K_elems * static_cast<double>(N) +
+                                        static_cast<double>(M) * K_elems);
+
+  int best_sk = 1;
+  double best_cost = 1e30;
+  for (int sk = 1; sk <= max_sk; ++sk) {
+    int total_ctas = base_ctas * sk;
+    int waves = (total_ctas + wave_cap - 1) / wave_cap;
+    double wave_eff =
+        static_cast<double>(total_ctas) / static_cast<double>(waves * wave_cap);
+    int full_waves = total_ctas / wave_cap;
+    int rem = total_ctas % wave_cap;
+    int rem_c = (rem > 0) ? ((rem + num_sms - 1) / num_sms) : 0;
+
+    int max_k = (k_units + sk - 1) / sk;
+    double k_eff = static_cast<double>(k_units) / static_cast<double>(sk * max_k);
+    bool non_div = (num_kb > 1) && ((num_kb % sk) != 0);
+    double div_pen = non_div ? (1.06 / k_eff) : 1.0;
+
+    double sm_peak =
+        static_cast<double>(full_waves) * (static_cast<double>(ctas_per_sm) / util[ctas_per_sm]);
+    if (rem_c > 0) {
+      sm_peak += static_cast<double>(rem_c) / util[rem_c];
+    }
+    double sm_avg = static_cast<double>(total_ctas) / static_cast<double>(num_sms);
+    double eff_work = (0.70 * sm_peak + 0.30 * sm_avg) * (static_cast<double>(max_k) + k_fixed);
+
+    double red_bytes = static_cast<double>(sk) * static_cast<double>(M) *
+                       static_cast<double>(N) * 8.0;
+    double red_pen =
+        (sk == 1)
+            ? 1.0
+            : (1.05 + 0.35 * (red_bytes / gemm_bytes) + 0.005 * static_cast<double>(sk));
+    double tail_pen = 1.0 + 0.12 * (1.0 - wave_eff);
+
+    double cost = eff_work * div_pen * red_pen * tail_pen;
+    if (cost < best_cost) {
+      best_cost = cost;
+      best_sk = sk;
+    }
+  }
+  return best_sk;
 }
 
 }  // namespace
@@ -1587,7 +1635,7 @@ torch::Tensor packed_gemm_mma(
   int k64_per_kb = static_cast<int>(eff_a8 / 64);
   int total_k64 = num_kb * k64_per_kb;
   int dev_idx = a_c.device().index();
-  int num_sms = get_cached_sm_count_mma(dev_idx);
+  int num_sms = fitq2_get_effective_sm_count(dev_idx);
   int out_dt = mma_dtype_to_code(out_dtype);
 
   int tile_mode = (M <= 16) ? 0 : ((M <= 32) ? 1 : ((M <= 64) ? 2 : 3));
@@ -1659,7 +1707,7 @@ std::optional<torch::Tensor> plain8_a8_mma_try(
   int k64_per_kb = static_cast<int>(eff_a8 / 64);
   int total_k64 = num_kb * k64_per_kb;
   int dev_idx = a_i8.device().index();
-  int num_sms = get_cached_sm_count_mma(dev_idx);
+  int num_sms = fitq2_get_effective_sm_count(dev_idx);
   int out_dt = mma_dtype_to_code(out_dtype);
 
   int tile_mode = (M <= 16) ? 0 : ((M <= 32) ? 1 : ((M <= 64) ? 2 : 3));
