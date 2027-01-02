@@ -317,6 +317,10 @@ void moe_plain8_gemm_into(
     int64_t top_k,
     int64_t a_row_div,
     int64_t block_size,
-    int64_t a8_block_size);
+    int64_t a8_block_size,
+    const std::optional<torch::Tensor>& sparse_bids = std::nullopt,
+    const std::optional<torch::Tensor>& dense_bids = std::nullopt,
+    const std::optional<torch::Tensor>& bucket_counts = std::nullopt,
+    bool unique_experts_per_token = false);
 
 }  // namespace vllm_fitq

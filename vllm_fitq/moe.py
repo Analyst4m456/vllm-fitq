@@ -976,6 +976,10 @@ class FitqMoEMethod(FusedMoEMethodBase):
                     a_row_div,
                     block_size,
                     a8_block,
+                    sparse_bids=sparse_bids,
+                    dense_bids=dense_bids,
+                    bucket_counts=bucket_counts,
+                    unique_experts_per_token=unique_experts_per_token,
                 )
                 return out, False
 
@@ -1031,6 +1035,10 @@ class FitqMoEMethod(FusedMoEMethodBase):
                     a_row_div,
                     block_size,
                     a8_block,
+                    sparse_bids=sparse_bids,
+                    dense_bids=dense_bids,
+                    bucket_counts=bucket_counts,
+                    unique_experts_per_token=unique_experts_per_token,
                 )
             return out, False
 

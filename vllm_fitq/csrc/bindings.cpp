@@ -291,5 +291,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Grouped MoE unrotated A16 packed GEMM writing in-place into out (rot_in == 1)");
 
   m.def("moe_plain8_gemm_into", &vllm_fitq::moe_plain8_gemm_into,
-        "Grouped MoE plain8 A8/A16 GEMM writing in-place into out (CUDA Graph safe)");
+        pybind11::arg("out"), pybind11::arg("a_or_x"), pybind11::arg("scale"),
+        pybind11::arg("q_u8"), pybind11::arg("expert_q_offsets"),
+        pybind11::arg("expert_code_ids"), pybind11::arg("s_row"),
+        pybind11::arg("sorted_token_ids"), pybind11::arg("expert_ids"),
+        pybind11::arg("num_tokens_post_padded"), pybind11::arg("topk_weights"),
+        pybind11::arg("num_valid_tokens"), pybind11::arg("top_k"),
+        pybind11::arg("a_row_div"), pybind11::arg("block_size"),
+        pybind11::arg("a8_block_size"),
+        pybind11::arg("sparse_bids") = std::nullopt,
+        pybind11::arg("dense_bids") = std::nullopt,
+        pybind11::arg("bucket_counts") = std::nullopt,
+        pybind11::arg("unique_experts_per_token") = false,
+        "Grouped MoE plain8 A8/A16 GEMM writing in-place into out (CUDA Graph safe, optional Pigeonhole compaction)");
 }

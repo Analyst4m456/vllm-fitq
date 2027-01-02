@@ -1556,3 +1556,700 @@ def test_moe_mma64_v4_mi_mask_and_bands_parity(band_codes: tuple[str, ...], out_
 
     tol = 2e-2 if out_dtype == torch.bfloat16 else 2e-3
     torch.testing.assert_close(out_v4, out_ref.to(out_dtype), rtol=tol, atol=tol)
+
+
+def _fp32_dequant_a8(a_i8: torch.Tensor, scale: torch.Tensor, a8_blk: int) -> torch.Tensor:
+    M_rows, K = a_i8.shape
+    eff = K if a8_blk <= 0 else a8_blk
+    return (a_i8.to(torch.float32).view(M_rows, K // eff, eff) * scale.unsqueeze(-1)).view(M_rows, K)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "codes,M,block_size,N,K,out_dtype,weighted",
+    [
+        # Full BAND_AUDIO3 {fq3, fq4, fq6}: M=1,4,16,48,260, bs={4,16,64}, bf16/fp32, weighted/unweighted
+        (("fq3", "fq4", "fq6"), 1, 16, 512, 2048, torch.bfloat16, True),
+        (("fq3", "fq4", "fq6"), 1, 16, 512, 2048, torch.bfloat16, False),
+        (("fq3", "fq4", "fq6"), 1, 16, 512, 2048, torch.float32, True),
+        (("fq3", "fq4", "fq6"), 4, 16, 1024, 2048, torch.bfloat16, True),
+        (("fq3", "fq4", "fq6"), 4, 16, 1024, 2048, torch.float32, False),
+        (("fq3", "fq4", "fq6"), 16, 16, 304, 512, torch.bfloat16, False),
+        (("fq3", "fq4", "fq6"), 16, 16, 304, 512, torch.float32, True),
+        (("fq3", "fq4", "fq6"), 48, 64, 512, 512, torch.bfloat16, True),
+        (("fq3", "fq4", "fq6"), 48, 64, 512, 512, torch.bfloat16, False),
+        (("fq3", "fq4", "fq6"), 48, 64, 512, 512, torch.float32, True),
+        (("fq3", "fq4", "fq6"), 260, 16, 256, 512, torch.bfloat16, True),
+        (("fq3", "fq4", "fq6"), 260, 16, 256, 512, torch.float32, False),
+        (("fq3", "fq4", "fq6"), 4, 4, 256, 512, torch.float32, True),
+        (("fq3", "fq4", "fq6"), 4, 4, 256, 512, torch.bfloat16, False),
+        # 2-code subsets hitting BAND_AUDIO3
+        (("fq3", "fq6"), 4, 16, 1024, 2048, torch.float32, True),
+        (("fq3", "fq6"), 48, 64, 512, 512, torch.bfloat16, True),
+        (("fq4", "fq6"), 4, 16, 1024, 2048, torch.float32, True),
+        (("fq4", "fq6"), 48, 64, 512, 512, torch.bfloat16, True),
+    ],
+)
+def test_moe_band_audio3_parity_and_cuda_graph(
+    codes: tuple[str, ...],
+    M: int,
+    block_size: int,
+    N: int,
+    K: int,
+    out_dtype: torch.dtype,
+    weighted: bool,
+):
+    """Verify BAND_AUDIO3 ({fq3, fq4, fq6} and subsets) vs exact FP32 reference across M, block_size, dtypes, weights & CG."""
+
+    device = torch.device("cuda")
+    E, top_k = 12, 4
+    R = M * top_k
+    g = torch.Generator(device="cpu").manual_seed(
+        5100 + M * 13 + block_size * 7 + N + len(codes) * 101 + (1 if out_dtype == torch.bfloat16 else 0) + (2 if weighted else 0)
+    )
+
+    # Mix all requested codes + 1 plain8 sentinel expert (cid = -1) to confirm plain8 slots remain untouched.
+    expert_kinds = [codes[e % len(codes)] for e in range(E - 1)] + ["plain8"]
+    s_row = (0.03 + 0.06 * torch.rand((E, N), generator=g, dtype=torch.float32)).to(device)
+    x = torch.randn((M, K), generator=g, dtype=torch.bfloat16).to(device)
+    sign_in = torch.randint(-(1 << 31), (1 << 31) - 1, (K // 32,), generator=g, dtype=torch.int32).to(device)
+    a_i8, scale, s_tok, _ = ops.rot_a8_quant(x, sign_in, rot_in=128, a8_block_size=128)
+
+    topk_ids = torch.randint(0, E, (M, top_k), generator=g, dtype=torch.int32)
+    # Guarantee every packed code in the band + plain8 sentinel expert appears in routing.
+    for i in range(min(top_k - 1, len(codes))):
+        topk_ids[0, i] = i
+    topk_ids[0, top_k - 1] = E - 1
+    if M >= 4:
+        # Force at least one dense (>=3 hits) expert per code so MMA16 + sparse16 both execute!
+        for ci in range(len(codes)):
+            topk_ids[:3, ci % (top_k - 1)] = ci
+
+    topk_weights = torch.softmax(torch.randn((M, top_k), generator=g), dim=-1).to(device)
+    tw_arg = topk_weights.reshape(-1) if weighted else None
+
+    use_prep = (block_size == 16) and (R <= 512) and (M in (1, 4, 16))
+    sparse_bids = dense_bids = bucket_counts = None
+    if use_prep:
+        a_i8, scale, s_tok, sids, eids, ntp, sparse_bids, dense_bids, bucket_counts = (
+            ops.moe_prep_rot_align_16(x, sign_in, topk_ids.to(device), None, E, E)
+        )
+    else:
+        sids, eids, ntp = _build_aligned_moe_blocks(topk_ids, E, block_size, device)
+
+    parts, offs, cids = [], [], []
+    per_exp_streams: dict[int, torch.Tensor] = {}
+    off = 0
+    for e, kind in enumerate(expert_kinds):
+        if kind == "plain8":
+            offs.append(0)
+            cids.append(-1)
+        else:
+            sp = CODE_SPECS[kind]
+            st = torch.randint(
+                -(1 << 31), (1 << 31) - 1, (K // 16, N // 16, sp.W), generator=g, dtype=torch.int32
+            ).to(device)
+            per_exp_streams[e] = st
+            parts.append(st.reshape(-1))
+            offs.append(off)
+            off += st.numel()
+            cids.append(sp.code_id)
+
+    streams_flat = torch.cat(parts, dim=0)
+    t_off = torch.tensor(offs, device=device, dtype=torch.int64)
+    t_cid = torch.tensor(cids, device=device, dtype=torch.int32)
+    code_mask = 0
+    units = [1.0] * 15
+    for cname in codes:
+        sp = CODE_SPECS[cname]
+        code_mask |= 1 << sp.code_id
+        units[sp.code_id] = float(
+            torch.tensor([sp.default_unit_hex], dtype=torch.int32).view(torch.float32).item()
+        )
+
+    sentinel_val = -321.5
+    out = torch.full((R, N), sentinel_val, device=device, dtype=out_dtype)
+    ops.moe_packed_gemm_mixed_fused_into(
+        out, a_i8, scale, s_tok, streams_flat, t_off, t_cid, s_row,
+        sids, eids, ntp, tw_arg,
+        M, top_k, top_k, block_size, code_mask, units, 128,
+        sparse_bids=sparse_bids, dense_bids=dense_bids, bucket_counts=bucket_counts,
+        unique_experts_per_token=False,
+    )
+
+    # Exact FP32 reference from dequant_packed_weight on dequantized A8 activations.
+    a_deq = _fp32_dequant_a8(a_i8, scale, 128)
+    flat_ids = topk_ids.reshape(-1)
+    flat_w = topk_weights.reshape(-1)
+    ref_f32 = torch.full((R, N), sentinel_val, device=device, dtype=torch.float32)
+    plain8_slots = (flat_ids == (E - 1)).nonzero(as_tuple=False).reshape(-1).to(device)
+    for e, kind in enumerate(expert_kinds):
+        if kind == "plain8":
+            continue
+        slots = (flat_ids == e).nonzero(as_tuple=False).reshape(-1)
+        if slots.numel() == 0:
+            continue
+        sp = CODE_SPECS[kind]
+        w_f32 = ops.dequant_packed_weight(per_exp_streams[e], s_row[e], sp.code_id, units[sp.code_id])
+        tok_idx = (slots // top_k).to(device)
+        y_e = a_deq[tok_idx] @ w_f32.T
+        slots_dev = slots.to(device)
+        if weighted:
+            y_e = y_e * flat_w[slots_dev].unsqueeze(-1)
+        ref_f32[slots_dev] = y_e
+
+    tol = 2e-2 if out_dtype == torch.bfloat16 else 2e-3
+    torch.testing.assert_close(out, ref_f32.to(out_dtype), rtol=tol, atol=tol)
+    if plain8_slots.numel() > 0:
+        expected_sentinel = torch.full_like(out[plain8_slots], sentinel_val)
+        assert torch.equal(out[plain8_slots], expected_sentinel), "BAND_AUDIO3 must never overwrite plain8 slots"
+
+    # Multi-layer CUDA Graph capture & replay on representative shapes.
+    if codes == ("fq3", "fq4", "fq6") and M in (1, 4, 48, 260) and out_dtype == torch.bfloat16 and weighted:
+        g_out = torch.full((R, N), sentinel_val, device=device, dtype=out_dtype)
+        for _ in range(2):
+            ops.moe_packed_gemm_mixed_fused_into(
+                g_out, a_i8, scale, s_tok, streams_flat, t_off, t_cid, s_row,
+                sids, eids, ntp, tw_arg,
+                M, top_k, top_k, block_size, code_mask, units, 128,
+                sparse_bids=sparse_bids, dense_bids=dense_bids, bucket_counts=bucket_counts,
+                unique_experts_per_token=False,
+            )
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for _ in range(4):
+                ops.moe_packed_gemm_mixed_fused_into(
+                    g_out, a_i8, scale, s_tok, streams_flat, t_off, t_cid, s_row,
+                    sids, eids, ntp, tw_arg,
+                    M, top_k, top_k, block_size, code_mask, units, 128,
+                    sparse_bids=sparse_bids, dense_bids=dense_bids, bucket_counts=bucket_counts,
+                    unique_experts_per_token=False,
+                )
+        for _ in range(2):
+            graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(g_out, out)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize(
+    "M,block_size,N,K,a8_blk,a_row_div_mode,out_dtype,weighted",
+    [
+        # Decode M=1 (W13 & W2, fp32/bf16/fp16, weighted/unweighted)
+        (1, 16, 1024, 2048, 128, "topk", torch.float32, True),
+        (1, 16, 1024, 2048, 128, "topk", torch.bfloat16, True),
+        (1, 16, 1024, 2048, 128, "topk", torch.float16, False),
+        (1, 16, 2048, 256, 128, "one", torch.bfloat16, False),
+        (1, 16, 2048, 256, 128, "one", torch.float32, True),
+        # Decode M=2 & M=4 (valid_cnt 1..4, W13 Split-K & W2 a_row_div=1)
+        (2, 16, 512, 2048, 128, "topk", torch.bfloat16, True),
+        (4, 16, 1024, 2048, 128, "topk", torch.bfloat16, True),
+        (4, 16, 1024, 2048, 128, "topk", torch.float32, False),
+        (4, 16, 2048, 512, 128, "one", torch.bfloat16, True),
+        # Medium-M=16 hybrid sparse16 || MMA16 (split4 & mma16x128, all 3 dtypes, weighted & unweighted)
+        (16, 16, 512, 2048, 128, "topk", torch.float32, True),
+        (16, 16, 512, 2048, 128, "topk", torch.bfloat16, True),
+        (16, 16, 512, 2048, 128, "topk", torch.float16, False),
+        (16, 16, 512, 512, 128, "one", torch.bfloat16, True),
+        (16, 16, 512, 512, 128, "one", torch.float32, False),
+        # Large-M=64 block_size=64 MMA64x128 (all 3 dtypes, coalesced BF16 & weighted/unweighted)
+        (64, 64, 512, 512, 128, "topk", torch.float32, True),
+        (64, 64, 512, 512, 128, "topk", torch.bfloat16, True),
+        (64, 64, 512, 512, 128, "topk", torch.bfloat16, False),
+        (64, 64, 512, 512, 128, "topk", torch.float16, True),
+        # Prefill M=260 block_size=16
+        (260, 16, 256, 512, 128, "topk", torch.bfloat16, True),
+        (260, 16, 256, 512, 128, "topk", torch.float32, False),
+        # Non-128 a8_block_size = 64 and 0 (K) across block_size=16 & 64
+        (16, 16, 256, 512, 64, "topk", torch.float32, True),
+        (32, 64, 256, 512, 64, "topk", torch.bfloat16, True),
+        (16, 16, 256, 512, 0, "topk", torch.float32, True),
+        (32, 64, 256, 512, 0, "topk", torch.bfloat16, True),
+        # block_size=4 kBlock4 GEMV
+        (4, 4, 256, 512, 128, "topk", torch.float32, True),
+    ],
+)
+def test_moe_plain8_a8_parity_and_sentinel(
+    mixed: bool,
+    M: int,
+    block_size: int,
+    N: int,
+    K: int,
+    a8_blk: int,
+    a_row_div_mode: str,
+    out_dtype: torch.dtype,
+    weighted: bool,
+):
+    """Verify optimized moe_plain8_gemm_into A8 (GEMV + MMA16/Split4 + MMA64) vs exact FP32 ref + sentinel preservation."""
+
+    device = torch.device("cuda")
+    E, top_k = 12, 4
+    R = M * top_k
+    a_row_div = top_k if a_row_div_mode == "topk" else 1
+    a_rows_total = M if a_row_div > 1 else R
+    g = torch.Generator(device="cpu").manual_seed(
+        6100 + M * 19 + block_size * 11 + N + K + a8_blk * 3 + (100 if mixed else 0)
+        + (1 if out_dtype == torch.bfloat16 else (2 if out_dtype == torch.float16 else 0))
+        + (4 if weighted else 0)
+    )
+
+    x = torch.randn((a_rows_total, K), generator=g, dtype=torch.bfloat16).to(device)
+    sign_in = torch.randint(-(1 << 31), (1 << 31) - 1, (K // 32,), generator=g, dtype=torch.int32).to(device)
+    rot_in = 128 if (K % 128) == 0 else 64
+    a_i8, scale, _, _ = ops.rot_a8_quant(x, sign_in, rot_in=rot_in, a8_block_size=a8_blk)
+
+    s_row = (0.02 + 0.05 * torch.rand((E, N), generator=g, dtype=torch.float32)).to(device)
+    topk_ids = torch.randint(0, E, (M, top_k), generator=g, dtype=torch.int32)
+    # Ensure both plain8 and (when mixed) packed experts are routed, including sparse (1..2) & dense (>=3) hits.
+    topk_ids[0, 0] = 0
+    topk_ids[0, 1] = 1
+    if M >= 4:
+        topk_ids[:3, 0] = 0  # dense plain8 expert
+        topk_ids[:3, 1] = 1  # dense packed (when mixed) or plain8 expert
+    topk_weights = torch.softmax(torch.randn((M, top_k), generator=g), dim=-1).to(device)
+    tw_arg = topk_weights.reshape(-1) if weighted else None
+
+    use_prep = (
+        block_size == 16
+        and a8_blk == 128
+        and a_row_div > 1
+        and R <= 512
+        and M in (4, 16)
+    )
+    sparse_bids = dense_bids = bucket_counts = None
+    if use_prep:
+        a_i8, scale, _, sids, eids, ntp, sparse_bids, dense_bids, bucket_counts = (
+            ops.moe_prep_rot_align_16(x, sign_in, topk_ids.to(device), None, E, E)
+        )
+    else:
+        sids, eids, ntp = _build_aligned_moe_blocks(topk_ids, E, block_size, device)
+
+    per_exp_q: dict[int, torch.Tensor] = {}
+    if mixed:
+        # Even experts are plain8 (-1); odd experts are packed (fq3=8 / fq4=10 / fq6=14) and MUST stay untouched!
+        cids = [-1 if (e % 2 == 0) else [8, 10, 14][(e // 2) % 3] for e in range(E)]
+        q_parts: list[torch.Tensor] = []
+        q_offs: list[int] = []
+        off = 0
+        for e, cid in enumerate(cids):
+            if cid == -1:
+                q = torch.randint(0, 256, (N, K), generator=g, dtype=torch.uint8).to(device)
+                per_exp_q[e] = q
+                q_parts.append(q.reshape(-1))
+                q_offs.append(off)
+                off += q.numel()
+            else:
+                q_offs.append(0)
+        q_arg = torch.cat(q_parts, dim=0)
+        q_off_arg = torch.tensor(q_offs, device=device, dtype=torch.int64)
+        cid_arg = torch.tensor(cids, device=device, dtype=torch.int32)
+    else:
+        q_3d = torch.randint(0, 256, (E, N, K), generator=g, dtype=torch.uint8).to(device)
+        for e in range(E):
+            per_exp_q[e] = q_3d[e]
+        q_arg = q_3d
+        q_off_arg = None
+        cid_arg = None
+        cids = [-1] * E
+
+    sentinel_val = -777.5
+    out = torch.full((R, N), sentinel_val, device=device, dtype=out_dtype)
+    ops.moe_plain8_gemm_into(
+        out, a_i8, scale, q_arg, q_off_arg, cid_arg, s_row,
+        sids, eids, ntp, tw_arg,
+        M, top_k, a_row_div, block_size, a8_blk,
+        sparse_bids=sparse_bids, dense_bids=dense_bids, bucket_counts=bucket_counts,
+        unique_experts_per_token=False,
+    )
+
+    # Exact FP32 reference on plain8 experts; packed expert slots MUST remain bit-exact sentinel_val!
+    a_deq = _fp32_dequant_a8(a_i8, scale, a8_blk)
+    flat_ids = topk_ids.reshape(-1)
+    flat_w = topk_weights.reshape(-1)
+    ref_f32 = torch.full((R, N), sentinel_val, device=device, dtype=torch.float32)
+    packed_slots_list: list[torch.Tensor] = []
+    for e in range(E):
+        slots = (flat_ids == e).nonzero(as_tuple=False).reshape(-1)
+        if slots.numel() == 0:
+            continue
+        slots_dev = slots.to(device)
+        if cids[e] != -1:
+            packed_slots_list.append(slots_dev)
+            continue
+        w_f32 = (per_exp_q[e].to(torch.float32) - 128.0) * s_row[e].unsqueeze(1)
+        arows = (slots // top_k).to(device) if a_row_div > 1 else slots_dev
+        y_e = a_deq[arows] @ w_f32.T
+        if weighted:
+            y_e = y_e * flat_w[slots_dev].unsqueeze(-1)
+        ref_f32[slots_dev] = y_e
+
+    tol = 2e-3 if out_dtype == torch.float32 else (3e-2 if out_dtype == torch.bfloat16 else 2e-2)
+    torch.testing.assert_close(out, ref_f32.to(out_dtype), rtol=tol, atol=tol)
+    if packed_slots_list:
+        packed_slots = torch.cat(packed_slots_list, dim=0)
+        assert torch.equal(
+            out[packed_slots], torch.full_like(out[packed_slots], sentinel_val)
+        ), "moe_plain8_gemm_into must NEVER overwrite out rows belonging to packed experts"
+
+    # CUDA Graph capture & replay on key GEMV, MMA16, and MMA64 shapes.
+    if (M, block_size, a8_blk) in {(1, 16, 128), (16, 16, 128), (64, 64, 128), (260, 16, 128)} and out_dtype == torch.bfloat16 and weighted:
+        g_out = torch.full((R, N), sentinel_val, device=device, dtype=out_dtype)
+        for _ in range(2):
+            ops.moe_plain8_gemm_into(
+                g_out, a_i8, scale, q_arg, q_off_arg, cid_arg, s_row,
+                sids, eids, ntp, tw_arg,
+                M, top_k, a_row_div, block_size, a8_blk,
+                sparse_bids=sparse_bids, dense_bids=dense_bids, bucket_counts=bucket_counts,
+                unique_experts_per_token=False,
+            )
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            ops.moe_plain8_gemm_into(
+                g_out, a_i8, scale, q_arg, q_off_arg, cid_arg, s_row,
+                sids, eids, ntp, tw_arg,
+                M, top_k, a_row_div, block_size, a8_blk,
+                sparse_bids=sparse_bids, dense_bids=dense_bids, bucket_counts=bucket_counts,
+                unique_experts_per_token=False,
+            )
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(g_out, out)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "N,K,a8_blk,block_size,M",
+    [
+        (173, 512, 128, 16, 1),    # odd N, b128 GEMV
+        (173, 512, 128, 16, 20),   # odd N, MMA16x128
+        (173, 2048, 128, 16, 16),  # odd N, MMA16x32_split4
+        (173, 512, 128, 64, 48),   # odd N, MMA64x128
+        (304, 192, 64, 16, 16),    # N%128!=0, K=192 (non-mult-128), a8_blk=64
+        (173, 68, 0, 16, 8),       # odd N, K=68 (non-mult-16), general fallback
+        (257, 128, 128, 16, 1),    # odd N, K=128 (num_kb=1), b128 GEMV
+        (257, 128, 128, 64, 32),   # odd N, K=128 (num_kb=1), MMA64 general loop
+    ],
+)
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_moe_plain8_a8_unaligned_edges_and_odd_offsets(
+    N: int, K: int, a8_blk: int, block_size: int, M: int, out_dtype: torch.dtype
+):
+    """Verify moe_plain8_gemm_into A8 handles odd N, non-mult-16 K, num_kb=1, and non-16B-aligned flat q offsets."""
+    device = torch.device("cuda")
+    E, top_k = 6, 3
+    R = M * top_k
+    g = torch.Generator(device="cpu").manual_seed(6900 + N + K + block_size + M)
+
+    a_i8 = torch.randint(-127, 128, (M, K), generator=g, dtype=torch.int8).to(device)
+    eff_a8 = K if a8_blk <= 0 else a8_blk
+    num_kb = K // eff_a8
+    scale = (0.01 + 0.04 * torch.rand((M, num_kb), generator=g, dtype=torch.float32)).to(device)
+    s_row = (0.02 + 0.05 * torch.rand((E, N), generator=g, dtype=torch.float32)).to(device)
+
+    topk_ids = torch.randint(0, E, (M, top_k), generator=g, dtype=torch.int32)
+    topk_ids[0, 0] = 0
+    topk_ids[0, 1] = 1
+    if M >= 4:
+        topk_ids[:3, 0] = 0  # dense plain8 expert with deliberately unaligned offset
+    topk_weights = torch.softmax(torch.randn((M, top_k), generator=g), dim=-1).to(device)
+    sids, eids, ntp = _build_aligned_moe_blocks(topk_ids, E, block_size, device)
+
+    # Deliberately prepend 3 pad bytes so flat q_offsets are NOT 16B-aligned (exercises unaligned-B fallback!).
+    cids = [-1, 8, -1, 10, -1, 14]
+    q_parts = [torch.zeros((3,), dtype=torch.uint8, device=device)]
+    q_offs: list[int] = []
+    per_exp_q: dict[int, torch.Tensor] = {}
+    off = 3
+    for e, cid in enumerate(cids):
+        if cid == -1:
+            q = torch.randint(0, 256, (N, K), generator=g, dtype=torch.uint8).to(device)
+            per_exp_q[e] = q
+            q_parts.append(q.reshape(-1))
+            q_offs.append(off)
+            off += q.numel()
+        else:
+            q_offs.append(0)
+    q_flat = torch.cat(q_parts, dim=0)
+    t_qoff = torch.tensor(q_offs, device=device, dtype=torch.int64)
+    t_cid = torch.tensor(cids, device=device, dtype=torch.int32)
+
+    sentinel_val = -555.25
+    out = torch.full((R, N), sentinel_val, device=device, dtype=out_dtype)
+    ops.moe_plain8_gemm_into(
+        out, a_i8, scale, q_flat, t_qoff, t_cid, s_row,
+        sids, eids, ntp, topk_weights.reshape(-1),
+        M, top_k, top_k, block_size, a8_blk,
+    )
+
+    a_deq = _fp32_dequant_a8(a_i8, scale, a8_blk)
+    flat_ids = topk_ids.reshape(-1)
+    flat_w = topk_weights.reshape(-1)
+    ref_f32 = torch.full((R, N), sentinel_val, device=device, dtype=torch.float32)
+    packed_slots_list: list[torch.Tensor] = []
+    for e in range(E):
+        slots = (flat_ids == e).nonzero(as_tuple=False).reshape(-1)
+        if slots.numel() == 0:
+            continue
+        slots_dev = slots.to(device)
+        if cids[e] != -1:
+            packed_slots_list.append(slots_dev)
+            continue
+        w_f32 = (per_exp_q[e].to(torch.float32) - 128.0) * s_row[e].unsqueeze(1)
+        y_e = (a_deq[(slots // top_k).to(device)] @ w_f32.T) * flat_w[slots_dev].unsqueeze(-1)
+        ref_f32[slots_dev] = y_e
+
+    tol = 2e-3 if out_dtype == torch.float32 else (4e-2 if out_dtype == torch.bfloat16 else 2e-2)
+    torch.testing.assert_close(out, ref_f32.to(out_dtype), rtol=tol, atol=tol)
+    if packed_slots_list:
+        packed_slots = torch.cat(packed_slots_list, dim=0)
+        assert torch.equal(out[packed_slots], torch.full_like(out[packed_slots], sentinel_val))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("block_size", [4, 16, 64])
+def test_moe_band_audio3_adversarial_edges(block_size: int):
+    """Adversarial regression for BAND_AUDIO3: fp16, a_row_div=1 K=256, 4B-aligned streams_flat, out-of-band fq5 + EP=-1 sentinel, 0-len buckets."""
+    device = torch.device("cuda")
+    E, M, top_k = 8, 6, 4
+    R = M * top_k
+    N, K = 256, 256  # K=256 (TP=2 W2), a_row_div=1
+    g = torch.Generator(device="cpu").manual_seed(7100 + block_size)
+
+    # Experts 0..5 in BAND_AUDIO3 {fq3, fq4, fq6}; expert 6 is out-of-band fq5 (cid=12); expert 7 is plain8 (-1).
+    expert_kinds = ["fq3", "fq4", "fq6", "fq3", "fq4", "fq6", "fq5", "plain8"]
+    s_row = (0.03 + 0.05 * torch.rand((E, N), generator=g, dtype=torch.float32)).to(device)
+    x = torch.randn((R, K), generator=g, dtype=torch.bfloat16).to(device)  # a_row_div=1 -> R rows
+    sign_in = torch.randint(-(1 << 31), (1 << 31) - 1, (K // 32,), generator=g, dtype=torch.int32).to(device)
+    a_i8, scale, s_tok, _ = ops.rot_a8_quant(x, sign_in, rot_in=128, a8_block_size=128)
+
+    # Route tokens across in-band codes, out-of-band fq5 (e=6), plain8 (e=7), plus EP non-local (-1 via expert_map).
+    topk_ids = torch.randint(0, E, (M, top_k), generator=g, dtype=torch.int32)
+    topk_ids[0] = torch.tensor([0, 1, 2, 6], dtype=torch.int32)
+    topk_ids[1] = torch.tensor([2, 2, 7, 3], dtype=torch.int32)
+    topk_ids[:3, 0] = 2  # dense fq6 block
+    # Map global expert 5 -> -1 (EP non-local), others identity.
+    emap = torch.tensor([0, 1, 2, 3, 4, -1, 6, 7], dtype=torch.int32)
+    topk_ids[2, 3] = 5  # guaranteed EP non-local slot
+    topk_weights = torch.softmax(torch.randn((M, top_k), generator=g), dim=-1).to(device)
+    sids, eids, ntp = _build_aligned_moe_blocks(topk_ids, E, block_size, device, expert_map=emap)
+    # Prepend an explicit active-range EP=-1 block to verify kernel skips expert_id < 0 without touching out.
+    sids_ep = torch.cat([torch.full((block_size,), 0, device=device, dtype=torch.int32), sids])
+    eids_ep = torch.cat([torch.tensor([-1], device=device, dtype=torch.int32), eids])
+    ntp_ep = ntp + block_size
+
+    parts = [torch.zeros((1,), device=device, dtype=torch.int32)]  # +4B offset -> 4B-aligned (NOT 8B)!
+    offs, cids = [], []
+    per_exp: dict[int, torch.Tensor] = {}
+    off = 0
+    for e, kind in enumerate(expert_kinds):
+        if kind == "plain8":
+            offs.append(0)
+            cids.append(-1)
+        else:
+            sp = CODE_SPECS[kind]
+            st = torch.randint(-(1 << 31), (1 << 31) - 1, (K // 16, N // 16, sp.W), generator=g, dtype=torch.int32).to(device)
+            per_exp[e] = st
+            parts.append(st.reshape(-1))
+            offs.append(off)
+            off += st.numel()
+            cids.append(sp.code_id)
+    streams_buf = torch.cat(parts, dim=0)
+    streams_4b = streams_buf[1:]  # deliberately 4B-aligned, non-8B-aligned!
+    assert (streams_4b.data_ptr() & 7) == 4
+    t_off = torch.tensor(offs, device=device, dtype=torch.int64)
+    t_cid = torch.tensor(cids, device=device, dtype=torch.int32)
+
+    code_mask = (1 << CODE_SPECS["fq3"].code_id) | (1 << CODE_SPECS["fq4"].code_id) | (1 << CODE_SPECS["fq6"].code_id)
+    units = [1.0] * 15
+    for cname in ("fq3", "fq4", "fq6"):
+        sp = CODE_SPECS[cname]
+        units[sp.code_id] = float(torch.tensor([sp.default_unit_hex], dtype=torch.int32).view(torch.float32).item())
+
+    sentinel = -222.5
+    out = torch.full((R, N), sentinel, device=device, dtype=torch.float16)
+    ops.moe_packed_gemm_mixed_fused_into(
+        out, a_i8, scale, s_tok, streams_4b, t_off, t_cid, s_row,
+        sids_ep, eids_ep, ntp_ep, topk_weights.reshape(-1),
+        M, top_k, 1, block_size, code_mask, units, 128,
+    )
+
+    a_deq = _fp32_dequant_a8(a_i8, scale, 128)
+    flat_ids = topk_ids.reshape(-1)
+    flat_w = topk_weights.reshape(-1)
+    ref_f32 = torch.full((R, N), sentinel, device=device, dtype=torch.float32)
+    untouched: list[torch.Tensor] = []
+    for e, kind in enumerate(expert_kinds):
+        slots = (flat_ids == e).nonzero(as_tuple=False).reshape(-1)
+        if slots.numel() == 0:
+            continue
+        slots_dev = slots.to(device)
+        if int(emap[e].item()) < 0 or kind not in ("fq3", "fq4", "fq6"):
+            untouched.append(slots_dev)
+            continue
+        sp = CODE_SPECS[kind]
+        w_f32 = ops.dequant_packed_weight(per_exp[e], s_row[e], sp.code_id, units[sp.code_id])
+        y_e = (a_deq[slots_dev] @ w_f32.T) * flat_w[slots_dev].unsqueeze(-1)
+        ref_f32[slots_dev] = y_e
+
+    torch.testing.assert_close(out, ref_f32.to(torch.float16), rtol=2e-2, atol=2e-2)
+    assert untouched, "Test must cover out-of-band fq5, plain8, and EP=-1 slots"
+    u_slots = torch.cat(untouched, dim=0)
+    assert torch.equal(out[u_slots], torch.full_like(out[u_slots], sentinel))
+
+    # Regression for MEDIUM-2: 0-length dense_bids and 0-length sparse_bids on block_size=16!
+    if block_size == 16:
+        n_active_blks = int(ntp.item()) // 16
+        all_bids = torch.arange(n_active_blks, device=device, dtype=torch.int32)
+        empty_bids = torch.empty((0,), device=device, dtype=torch.int32)
+
+        # 0-len dense_bids (sparse only)
+        out_sp = torch.full((R, N), sentinel, device=device, dtype=torch.float16)
+        ops.moe_packed_gemm_mixed_fused_into(
+            out_sp, a_i8, scale, s_tok, streams_4b, t_off, t_cid, s_row,
+            sids, eids, ntp, topk_weights.reshape(-1),
+            M, top_k, 1, 16, code_mask, units, 128,
+            sparse_bids=all_bids, dense_bids=empty_bids,
+            bucket_counts=torch.tensor([n_active_blks, 0], device=device, dtype=torch.int32),
+        )
+        # 0-len sparse_bids (dense only)
+        out_dn = torch.full((R, N), sentinel, device=device, dtype=torch.float16)
+        ops.moe_packed_gemm_mixed_fused_into(
+            out_dn, a_i8, scale, s_tok, streams_4b, t_off, t_cid, s_row,
+            sids, eids, ntp, topk_weights.reshape(-1),
+            M, top_k, 1, 16, code_mask, units, 128,
+            sparse_bids=empty_bids, dense_bids=all_bids,
+            bucket_counts=torch.tensor([0, n_active_blks], device=device, dtype=torch.int32),
+        )
+        # Combined sparse + dense passes must equal full output!
+        combined = torch.where(out_dn != sentinel, out_dn, out_sp)
+        torch.testing.assert_close(combined, out, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_moe_plain8_a8_adversarial_edges():
+    """Adversarial regression for moe_plain8_a8: a8_blk=32, valid_cnt>4 with kSplits>1, unique_experts_per_token, 0-len buckets, EP=-1, scale check."""
+    device = torch.device("cuda")
+    g = torch.Generator(device="cpu").manual_seed(7200)
+
+    # 1. a8_block_size = 32 (general fallback path) + EP expert_id=-1 sentinel preservation
+    E, M, top_k, N, K = 4, 5, 2, 160, 128
+    R = M * top_k
+    a_i8 = torch.randint(-127, 128, (M, K), generator=g, dtype=torch.int8).to(device)
+    scale = (0.01 + 0.04 * torch.rand((M, K // 32), generator=g, dtype=torch.float32)).to(device)
+    q_u8 = torch.randint(0, 256, (E, N, K), generator=g, dtype=torch.uint8).to(device)
+    s_row = (0.02 + 0.05 * torch.rand((E, N), generator=g, dtype=torch.float32)).to(device)
+    topk_ids = torch.tensor([[0, 1], [1, 2], [2, 3], [0, 3], [1, 0]], dtype=torch.int32)
+    emap = torch.tensor([0, 1, -1, 3], dtype=torch.int32)  # expert 2 is non-local EP=-1
+    sids, eids, ntp = _build_aligned_moe_blocks(topk_ids, E, 16, device, expert_map=emap)
+    sentinel = -444.25
+    out_32 = torch.full((R, N), sentinel, device=device, dtype=torch.float32)
+    ops.moe_plain8_gemm_into(
+        out_32, a_i8, scale, q_u8, None, None, s_row, sids, eids, ntp, None,
+        M, top_k, top_k, 16, 32,
+    )
+    a_deq = _fp32_dequant_a8(a_i8, scale, 32)
+    ref_32 = torch.full((R, N), sentinel, device=device, dtype=torch.float32)
+    ep_slots = []
+    for slot, e in enumerate(topk_ids.reshape(-1).tolist()):
+        if int(emap[e].item()) < 0:
+            ep_slots.append(slot)
+            continue
+        w_f32 = (q_u8[e].to(torch.float32) - 128.0) * s_row[e].unsqueeze(1)
+        ref_32[slot] = (a_deq[slot // top_k : slot // top_k + 1] @ w_f32.T)[0]
+    torch.testing.assert_close(out_32, ref_32, rtol=1e-3, atol=1e-3)
+    assert torch.equal(out_32[ep_slots], torch.full((len(ep_slots), N), sentinel, device=device))
+
+    # Defensive scale shape check (LOW-2)
+    with pytest.raises(RuntimeError, match="scale shape mismatch"):
+        ops.moe_plain8_gemm_into(
+            out_32, a_i8, scale[:, :1].contiguous(), q_u8, None, None, s_row, sids, eids, ntp, None,
+            M, top_k, top_k, 16, 32,
+        )
+
+    # 2. valid_cnt > 4 (10 slots in one block!) with kSplits > 1 (K=2048, N=256, num_valid_slots <= 32 -> b128 GEMV multi-chunk v0=0,4,8!)
+    E2, M2, top_k2, N2, K2 = 4, 2, 8, 256, 2048
+    R2 = M2 * top_k2  # 16 <= 32 -> b128 GEMV with kSplits=4
+    a2 = torch.randint(-127, 128, (M2, K2), generator=g, dtype=torch.int8).to(device)
+    sc2 = (0.01 + 0.03 * torch.rand((M2, K2 // 128), generator=g, dtype=torch.float32)).to(device)
+    q2 = torch.randint(0, 256, (E2, N2, K2), generator=g, dtype=torch.uint8).to(device)
+    sr2 = (0.02 + 0.04 * torch.rand((E2, N2), generator=g, dtype=torch.float32)).to(device)
+    # Route 10 slots to expert 0 (valid_cnt=10 > 4 -> 3 chunks v0=0,4,8!) and 6 slots to expert 1
+    tk2 = torch.tensor([[0, 0, 0, 0, 0, 1, 1, 1], [0, 0, 0, 0, 0, 1, 1, 1]], dtype=torch.int32)
+    sids2, eids2, ntp2 = _build_aligned_moe_blocks(tk2, E2, 16, device)
+    out2 = torch.empty((R2, N2), device=device, dtype=torch.float32)
+    ops.moe_plain8_gemm_into(
+        out2, a2, sc2, q2, None, None, sr2, sids2, eids2, ntp2, None,
+        M2, top_k2, top_k2, 16, 128,
+    )
+    a2_deq = _fp32_dequant_a8(a2, sc2, 128)
+    ref2 = torch.empty_like(out2)
+    for slot, e in enumerate(tk2.reshape(-1).tolist()):
+        w_f32 = (q2[e].to(torch.float32) - 128.0) * sr2[e].unsqueeze(1)
+        ref2[slot] = (a2_deq[slot // top_k2 : slot // top_k2 + 1] @ w_f32.T)[0]
+    torch.testing.assert_close(out2, ref2, rtol=2e-3, atol=2e-3)
+
+    # 3. unique_experts_per_token=True + 0-length dense_bids & 0-length sparse_bids regressions (MEDIUM-2)
+    E3, N3, K3 = 8, 512, 512
+    q3 = torch.randint(0, 256, (E3, N3, K3), generator=g, dtype=torch.uint8).to(device)
+    sr3 = (0.02 + 0.04 * torch.rand((E3, N3), generator=g, dtype=torch.float32)).to(device)
+    for M3 in (1, 2, 10):
+        top_k3 = 4
+        R3 = M3 * top_k3
+        x3 = torch.randn((M3, K3), generator=g, dtype=torch.bfloat16).to(device)
+        sign3 = torch.randint(-(1 << 31), (1 << 31) - 1, (K3 // 32,), generator=g, dtype=torch.int32).to(device)
+        # Distinct experts per token so unique_experts_per_token=True is valid!
+        tk3 = torch.stack([torch.randperm(E3, generator=g)[:top_k3] for _ in range(M3)]).to(torch.int32)
+        if M3 >= 10:
+            tk3[:4, 0] = 0  # guaranteed dense block (valid_cnt >= 4)
+        a3, sc3, _, sids3, eids3, ntp3, sp3, dn3, bc3 = ops.moe_prep_rot_align_16(
+            x3, sign3, tk3.to(device), None, E3, E3
+        )
+        out3 = torch.empty((R3, N3), device=device, dtype=torch.bfloat16)
+        ops.moe_plain8_gemm_into(
+            out3, a3, sc3, q3, None, None, sr3, sids3, eids3, ntp3, None,
+            M3, top_k3, top_k3, 16, 128,
+            sparse_bids=sp3, dense_bids=dn3, bucket_counts=bc3,
+            unique_experts_per_token=True,
+        )
+        a3_deq = _fp32_dequant_a8(a3, sc3, 128)
+        ref3 = torch.empty((R3, N3), device=device, dtype=torch.float32)
+        for slot, e in enumerate(tk3.reshape(-1).tolist()):
+            w_f32 = (q3[e].to(torch.float32) - 128.0) * sr3[e].unsqueeze(1)
+            ref3[slot] = (a3_deq[slot // top_k3 : slot // top_k3 + 1] @ w_f32.T)[0]
+        torch.testing.assert_close(out3, ref3.to(torch.bfloat16), rtol=3e-2, atol=3e-2)
+
+        # Explicitly pass 0-length dense_bids (when M3 == 2, all blocks are sparse!) and 0-length sparse_bids (when M3 == 10)
+        n_blks = int(ntp3.item()) // 16
+        all_b = torch.arange(n_blks, device=device, dtype=torch.int32)
+        empty_b = torch.empty((0,), device=device, dtype=torch.int32)
+        if M3 == 2:
+            out_z = torch.empty((R3, N3), device=device, dtype=torch.bfloat16)
+            ops.moe_plain8_gemm_into(
+                out_z, a3, sc3, q3, None, None, sr3, sids3, eids3, ntp3, None,
+                M3, top_k3, top_k3, 16, 128,
+                sparse_bids=all_b, dense_bids=empty_b,
+                bucket_counts=torch.tensor([n_blks, 0], device=device, dtype=torch.int32),
+                unique_experts_per_token=False,
+            )
+            torch.testing.assert_close(out_z, out3, rtol=1e-3, atol=1e-3)
+        elif M3 == 10:
+            # Separate 0-len dense_bids (sparse only) + 0-len sparse_bids (dense only)
+            out_s = torch.full((R3, N3), sentinel, device=device, dtype=torch.bfloat16)
+            ops.moe_plain8_gemm_into(
+                out_s, a3, sc3, q3, None, None, sr3, sids3, eids3, ntp3, None,
+                M3, top_k3, top_k3, 16, 128,
+                sparse_bids=all_b, dense_bids=empty_b,
+                bucket_counts=torch.tensor([n_blks, 0], device=device, dtype=torch.int32),
+            )
+            out_d = torch.full((R3, N3), sentinel, device=device, dtype=torch.bfloat16)
+            ops.moe_plain8_gemm_into(
+                out_d, a3, sc3, q3, None, None, sr3, sids3, eids3, ntp3, None,
+                M3, top_k3, top_k3, 16, 128,
+                sparse_bids=empty_b, dense_bids=all_b,
+                bucket_counts=torch.tensor([0, n_blks], device=device, dtype=torch.int32),
+            )
+            comb = torch.where(out_d != sentinel, out_d, out_s)
+            torch.testing.assert_close(comb, out3, rtol=1e-3, atol=1e-3)

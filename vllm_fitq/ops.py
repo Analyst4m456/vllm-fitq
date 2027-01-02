@@ -882,6 +882,10 @@ def _op_moe_plain8_gemm_into(
     a_row_div: int,
     block_size: int,
     a8_block_size: int,
+    sparse_bids: torch.Tensor | None = None,
+    dense_bids: torch.Tensor | None = None,
+    bucket_counts: torch.Tensor | None = None,
+    unique_experts_per_token: bool = False,
 ) -> None:
     _require_c_ext().moe_plain8_gemm_into(
         out,
@@ -900,6 +904,10 @@ def _op_moe_plain8_gemm_into(
         a_row_div,
         block_size,
         a8_block_size,
+        sparse_bids,
+        dense_bids,
+        bucket_counts,
+        unique_experts_per_token,
     )
 
 
@@ -921,6 +929,10 @@ def _fake_moe_plain8_gemm_into(
     a_row_div: int,
     block_size: int,
     a8_block_size: int,
+    sparse_bids: torch.Tensor | None = None,
+    dense_bids: torch.Tensor | None = None,
+    bucket_counts: torch.Tensor | None = None,
+    unique_experts_per_token: bool = False,
 ) -> None:
     return None
 
@@ -1445,6 +1457,10 @@ def moe_plain8_gemm_into(
     a_row_div: int,
     block_size: int,
     a8_block_size: int = 128,
+    sparse_bids: torch.Tensor | None = None,
+    dense_bids: torch.Tensor | None = None,
+    bucket_counts: torch.Tensor | None = None,
+    unique_experts_per_token: bool = False,
 ) -> None:
     _op_moe_plain8_gemm_into(
         out,
@@ -1463,4 +1479,8 @@ def moe_plain8_gemm_into(
         a_row_div,
         block_size,
         a8_block_size,
+        sparse_bids,
+        dense_bids,
+        bucket_counts,
+        unique_experts_per_token,
     )
